@@ -24,6 +24,8 @@ LISTING_FIELDS_FOR_LLM: tuple[str, ...] = (
     "category",
     "city",
     "price",
+    "avg_market_price",
+    "calculated_discount",
     "title",
     "description",
     "material",

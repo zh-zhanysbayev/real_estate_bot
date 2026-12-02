@@ -24,6 +24,7 @@ import aiofiles
 from core.categories import CATEGORIES, LISTING_FIELDS_FOR_LLM
 from core.llm import LLMError, LLMHub, extract_json_object, extract_tag
 from core.preferences import filter_for_category
+from core.pricing import calculate_discount, categorize_deal, sort_by_discount
 from core.settings import load_settings
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,22 @@ LAYOUT_USER_REQUEST = (
 )
 MAX_LAYOUT_LENGTH = 300
 
+# Добавляется к формату ответа, когда у объявления есть средняя рыночная цена.
+# Саму скидку считает код (core/pricing.py); модель только объясняет причину.
+DEAL_FORMAT_INSTRUCTIONS = """\
+# Выгодность цены
+
+В данных объявления есть avg_market_price (средняя цена по рынку) и calculated_discount \
+(скидка к средней в процентах, уже посчитана программой; не пересчитывай её. \
+Положительное значение — цена ниже средней).
+Если цена ниже средней, проанализируй описание и фото и укажи предполагаемую ПРИЧИНУ скидки \
+(например: "последний этаж", "нужен ремонт", "срочная продажа"). Сохрани причину в поле "deal_reason" \
+JSON-объекта короткой фразой.
+Если причину по описанию и фото определить нельзя, не выдумывай её: "deal_reason": null. \
+Если цена не ниже средней, тоже "deal_reason": null.
+"""
+MAX_DEAL_REASON_LENGTH = 200
+
 
 class AnalysisError(LLMError):
     """Ошибка анализа одного объявления: оно пропускается, остальные продолжают обрабатываться."""
@@ -129,7 +146,9 @@ class Analyst:
             return ""
         return filter_for_category(text, category)
 
-    def _build_system_prompt(self, category: str, with_image: bool, preferences: str = "") -> str:
+    def _build_system_prompt(
+        self, category: str, with_image: bool, preferences: str = "", with_deal: bool = False
+    ) -> str:
         if category not in CATEGORIES:
             raise AnalysisError(f"unknown category '{category}'")
         key = (category, with_image)
@@ -145,6 +164,8 @@ class Analyst:
         sections.append(OUTPUT_FORMAT_INSTRUCTIONS)
         if with_image:
             sections.append(LAYOUT_FORMAT_INSTRUCTIONS)
+        if with_deal:
+            sections.append(DEAL_FORMAT_INSTRUCTIONS)
         return "\n\n".join(sections)
 
     @staticmethod
@@ -188,6 +209,19 @@ class Analyst:
         return value
 
     @staticmethod
+    def _extract_deal_reason(data: dict[str, Any]) -> str | None:
+        """Причина скидки: короткая строка или None. Мусор в поле не ломает оценку."""
+        value = data.get("deal_reason")
+        if not isinstance(value, str):
+            return None
+        value = " ".join(value.split())
+        if not value:
+            return None
+        if len(value) > MAX_DEAL_REASON_LENGTH:
+            value = value[: MAX_DEAL_REASON_LENGTH - 1].rstrip() + "…"
+        return value
+
+    @staticmethod
     def parse_response(
         text: str | None, listing_id: str, expect_layout: bool = False
     ) -> dict[str, Any]:
@@ -227,6 +261,7 @@ class Analyst:
             "reasoning_summary": summary.strip(),
             "flags": flags,
             "layout_analysis": Analyst._extract_layout(data, text) if expect_layout else None,
+            "deal_reason": Analyst._extract_deal_reason(data),
         }
 
     # ---------------------------------------------------------------- analysis
@@ -239,7 +274,12 @@ class Analyst:
         messages = [
             {
                 "role": "system",
-                "content": self._build_system_prompt(category, bool(image_url), preferences),
+                "content": self._build_system_prompt(
+                    category,
+                    bool(image_url),
+                    preferences,
+                    with_deal=listing.get("calculated_discount") is not None,
+                ),
             },
             {"role": "user", "content": self._build_user_content(listing, image_url)},
         ]
@@ -255,14 +295,24 @@ class Analyst:
         if not isinstance(category, str):
             raise AnalysisError("listing has no category")
 
+        # Математику выгодности считает код, а не модель: модель получает готовую скидку.
+        discount = calculate_discount(listing.get("price"), listing.get("avg_market_price"))
+        listing = {**listing, "calculated_discount": discount}
+
+        analysis = None
         image_url = self._valid_image_url(listing)
         if image_url:
             try:
-                return await self._analyze(listing, category, image_url)
+                analysis = await self._analyze(listing, category, image_url)
             except LLMError as e:
                 # Фото может не загрузиться или модель не поддерживает картинки — не теряем объявление.
                 logger.warning("[%s] analysis with photo failed (%s); retrying text-only", listing_id, e)
-        return await self._analyze(listing, category, None)
+        if analysis is None:
+            analysis = await self._analyze(listing, category, None)
+
+        analysis["calculated_discount"] = discount
+        analysis["deal_status"] = categorize_deal(discount)
+        return analysis
 
     async def _safe_analyze(self, listing: dict[str, Any]) -> dict[str, Any] | None:
         """Обёртка: ошибка одного объявления не должна ронять весь пакет."""
@@ -300,7 +350,8 @@ class Analyst:
 
         outcomes = await asyncio.gather(*(self._safe_analyze(item) for item in listings))
         analyzed = [r for r in outcomes if r is not None]
-        kept = [r for r in analyzed if r["rating"] >= self.min_rating]
+        # Самые выгодные (наибольшая скидка к рынку) — в начале файла.
+        kept = sort_by_discount([r for r in analyzed if r["rating"] >= self.min_rating])
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         async with aiofiles.open(output_path, "w", encoding="utf-8") as f:

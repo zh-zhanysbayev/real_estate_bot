@@ -41,6 +41,7 @@ from core.checklist import CardChecker
 from core.cities import CITY_INFO, canonical_city, twogis_url
 from core.llm import LLMError, LLMHub
 from core.preferences import criteria_category, is_criteria_line
+from core.pricing import categorize_deal, format_money_short, format_percent, sort_by_discount
 from core.settings import load_settings
 
 logger = logging.getLogger(__name__)
@@ -280,34 +281,110 @@ def format_price(price: Any) -> str:
     return f"{price:,.0f}".replace(",", " ")
 
 
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def render_card(listing: dict[str, Any], *, html_mode: bool = True) -> str:
-    """Текст карточки. html_mode=False — простой текст (его получает контролёр чек-листа)."""
+    """Текст карточки в Telegram HTML (<b>, <i>, <a href>).
+
+    html_mode=False — простой текст без тегов (его получает контролёр чек-листа).
+    Числа выгодности (скидка, статус) приходят готовыми из кода (core/pricing.py), здесь они только
+    форматируются.
+    """
     esc = html.escape if html_mode else (lambda s: s)
+    bold = (lambda s: f"<b>{s}</b>") if html_mode else (lambda s: s)
+    ital = (lambda s: f"<i>{s}</i>") if html_mode else (lambda s: s)
+
     title = esc(str(listing.get("title") or "Без названия"))
+    city = esc(str(listing.get("city") or "не указан"))
     summary = esc(str(listing.get("reasoning_summary") or "")[:1500])
     flags = [esc(str(f)) for f in (listing.get("flags") or [])]
-    city = esc(str(listing.get("city") or "не указан"))
     layout = listing.get("layout_analysis")  # есть только если анализировалось фото
     map_url = twogis_url(listing.get("city"), listing.get("lat"), listing.get("lon"))
+    discount = listing.get("calculated_discount")
 
     lines = [
-        f"📌 <b>{title}</b>" if html_mode else f"📌 {title}",
-        f"🏙 Город: {city}",
-        f"💰 Цена: {esc(format_price(listing.get('price')))}",
-        f"⭐ Рейтинг: {listing.get('rating')}/10",
+        f"📌 {bold(title)}",
+        f"🏙 {bold('Город:')} {city}",
+        f"💰 {bold('Цена:')} {esc(format_price(listing.get('price')))}",
     ]
+
+    if _number(discount):  # строка выгодности: «🔥 Супер-цена: 12.7% ниже рынка (Средняя: 55 млн)»
+        status = esc(listing.get("deal_status") or categorize_deal(discount) or "")
+        if discount > 0:
+            verdict = f"{format_percent(discount)}% ниже рынка"
+        elif discount < 0:
+            verdict = f"{format_percent(-discount)}% выше рынка"
+        else:
+            verdict = "на уровне рынка"
+        avg = ital(f"Средняя: {format_money_short(listing.get('avg_market_price'))}")
+        lines.append(f"{bold(status + ':')} {verdict} ({avg})")
+
+        reason = listing.get("deal_reason")
+        if discount > 0 and isinstance(reason, str) and reason.strip():
+            reason = reason.strip()
+            lines.append(f"💡 {bold('Почему дешево:')} {ital(esc(reason[:1].upper() + reason[1:]))}")
+
+    lines.append(f"⭐ {bold('Рейтинг:')} {listing.get('rating')}/10")
     if isinstance(layout, str) and layout.strip():
-        label = "<b>Планировка:</b>" if html_mode else "Планировка:"
-        lines.append(f"🏠 {label} {esc(layout.strip())}")
+        lines.append(f"🏠 {bold('Планировка:')} {esc(layout.strip())}")
     if map_url:  # только для городов, для которых известна ссылка 2ГИС
         if html_mode:
             lines.append(f'🗺 <a href="{html.escape(map_url, quote=True)}">Открыть в 2ГИС</a>')
         else:
             lines.append(f"🗺 2ГИС: {map_url}")
+
     lines += ["", summary]
     if flags:
-        lines += ["", "⚠️ <b>Флаги:</b>" if html_mode else "⚠️ Флаги:"]
+        lines += ["", f"⚠️ {bold('Флаги:')}"]
         lines += [f"• {f}" for f in flags]
+    return "\n".join(lines)
+
+
+def ru_plural(n: int, one: str, few: str, many: str) -> str:
+    """1 объявление, 2 объявления, 5 объявлений."""
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def _short_descriptor(listing: dict[str, Any]) -> str:
+    """'2-комн, панель, Алматы' — для строк сводного отчёта."""
+    rooms = re.search(r"(\d+)\s*-?\s*комн", str(listing.get("title") or "").lower())
+    kind = f"{rooms.group(1)}-комн" if rooms else CATEGORY_LABELS.get(str(listing.get("category")), "Объект")
+    parts = [kind]
+    if listing.get("material"):
+        parts.append(str(listing["material"]).lower())
+    if listing.get("city"):
+        parts.append(str(listing["city"]))
+    return ", ".join(parts)
+
+
+def build_market_report(listings: list[dict[str, Any]]) -> str:
+    """Сводный HTML-отчёт для /show: сколько объявлений, лучшая скидка, топ-3 выгодных."""
+    discounts = [l["calculated_discount"] for l in listings if _number(l.get("calculated_discount"))]
+    best = max(discounts, default=None)
+    best_text = f"{format_percent(best)}%" if best is not None and best > 0 else "нет"
+    total = len(listings)
+
+    lines = [
+        f"📊 <b>Анализ рынка:</b> Найдено {total} {ru_plural(total, 'объявление', 'объявления', 'объявлений')}. "
+        f"Лучшая скидка: {best_text}."
+    ]
+    top = [l for l in sort_by_discount(listings) if _number(l.get("calculated_discount")) and l["calculated_discount"] > 0][:3]
+    if not top:
+        lines += ["", "🔥 <b>Предложений ниже рынка пока нет.</b>"]
+        return "\n".join(lines)
+
+    lines += ["", "🔥 <b>Топ-3 выгодных предложения:</b>" if len(top) == 3 else "🔥 <b>Выгодные предложения:</b>"]
+    for i, item in enumerate(top, 1):
+        lines.append(
+            f"{i}. <b>{html.escape(format_money_short(item.get('price')))}</b> "
+            f"(скидка {format_percent(item['calculated_discount'])}%) - {html.escape(_short_descriptor(item))}"
+        )
     return "\n".join(lines)
 
 
@@ -494,7 +571,7 @@ class Manager:
                 item for item in listings
                 if isinstance(item, dict) and "id" in item and listing_key(str(item["id"])) not in already
             ]
-            new.sort(key=lambda item: item.get("rating", 0), reverse=True)
+            new = sort_by_discount(new)  # самые выгодные (большая скидка к рынку) — первыми
 
             count = 0
             for item in new:
@@ -526,9 +603,14 @@ class Manager:
     async def on_show(self, message: Message, bot: Bot, state: FSMContext) -> None:
         await state.clear()  # команда отменяет ожидание причины отказа и анкету
         await self._subscribe(message.chat.id)
+        listings = [l for l in await self._read_json(self.filtered_path, []) if isinstance(l, dict)]
+        if not listings:
+            await message.answer("Объявлений пока нет.")
+            return
+        await message.answer(build_market_report(listings))  # сначала сводка, потом карточки
         count = await self.send_new_cards(bot, message.chat.id)
         if count == 0:
-            await message.answer("Новых объявлений пока нет.")
+            await message.answer("Новых карточек пока нет.")
 
     # -- /settings: анкета ---------------------------------------------------
     async def on_settings(self, message: Message, state: FSMContext) -> None:
