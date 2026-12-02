@@ -21,6 +21,7 @@ from typing import Any
 
 import aiofiles
 
+from core.categories import CATEGORIES, CATEGORY_LABELS
 from core.llm import LLMError, LLMHub, extract_json_object, extract_tag
 from core.settings import load_settings
 
@@ -38,12 +39,12 @@ PREFERENCES_TEMPLATE = """\
 {preferences}
 
 Оценивай объявление с учетом этих предпочтений пользователя. \
-Если оно не подходит под критерии, ставь низкий рейтинг."""
+Если оно не подходит под критерии, ставь низкий рейтинг.
+Сверяй материал объекта с предпочтениями пользователя."""
 
-CATEGORIES = ("apartment", "house", "land", "commercial")
-
-# Поля объявления, которые уходят в LLM как текст. image_url передаётся отдельной частью сообщения.
-LISTING_FIELDS_FOR_LLM = ("id", "category", "price", "title", "description")
+# Поля объявления, которые уходят в LLM как текст (пустые пропускаются).
+# image_url передаётся отдельной частью сообщения.
+LISTING_FIELDS_FOR_LLM = ("id", "category", "price", "title", "description", "material")
 
 OUTPUT_FORMAT_INSTRUCTIONS = """\
 # Формат ответа (строго)
@@ -113,16 +114,29 @@ class Analyst:
         except OSError as e:
             raise AnalysisError(f"cannot read prompt {path}: {e}") from e
 
-    async def _load_preferences(self) -> str:
-        """Предпочтения пользователя из data/user_preferences.txt ("" если файла нет)."""
+    async def _load_preferences(self, category: str) -> str:
+        """Предпочтения пользователя из data/user_preferences.txt ("" если файла нет).
+
+        Строки критериев других категорий ("Категория: Дом. ...") отбрасываются: условия для дома
+        не должны влиять на оценку квартиры. Строки без префикса "Категория:" (причины отказов)
+        остаются.
+        """
         try:
             async with aiofiles.open(self.preferences_path, encoding="utf-8") as f:
-                return (await f.read()).strip()
+                text = await f.read()
         except FileNotFoundError:
             return ""
         except OSError as e:
             logger.warning("Cannot read %s: %s", self.preferences_path, e)
             return ""
+
+        own_prefix = f"Категория: {CATEGORY_LABELS.get(category, '')}."
+        lines = [
+            ln.strip()
+            for ln in text.splitlines()
+            if ln.strip() and (not ln.startswith("Категория:") or ln.startswith(own_prefix))
+        ]
+        return "\n".join(lines)
 
     def _build_system_prompt(self, category: str, with_image: bool, preferences: str = "") -> str:
         if category not in CATEGORIES:
@@ -144,7 +158,7 @@ class Analyst:
 
     @staticmethod
     def _build_user_content(listing: dict[str, Any], image_url: str | None) -> str | list[dict[str, Any]]:
-        data = {k: listing.get(k) for k in LISTING_FIELDS_FOR_LLM}
+        data = {k: listing[k] for k in LISTING_FIELDS_FOR_LLM if listing.get(k) is not None}
         text = "Оцени это объявление:\n\n" + json.dumps(data, ensure_ascii=False, indent=2)
         if not image_url:
             return text
@@ -230,7 +244,7 @@ class Analyst:
     ) -> dict[str, Any]:
         role = "vision" if image_url else "analyst"
         model_cfg = self.hub.resolve(role, category)
-        preferences = await self._load_preferences()
+        preferences = await self._load_preferences(category)
         messages = [
             {
                 "role": "system",

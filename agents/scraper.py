@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 import aiofiles
 
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RAW_LISTINGS_PATH = PROJECT_ROOT / "data" / "raw_listings.json"
 
-Category = Literal["apartment", "house", "land", "commercial"]
+Category = Literal["apartment", "house", "land", "commercial", "garage"]
 
 
 class Listing(TypedDict):
@@ -33,6 +33,7 @@ class Listing(TypedDict):
     title: str
     description: str
     image_url: str
+    material: NotRequired[str]  # материал дома (пока только у квартир): Кирпич, Панель, Монолит...
 
 
 # --------------------------------------------------------------------------- #
@@ -51,12 +52,13 @@ def generate_test_listings() -> list[Listing]:
             "price": 125_000,
             "title": "2-комнатная квартира, 54 м², 5/9 этаж",
             "description": (
-                "Продаётся 2-комнатная квартира в панельном доме 1989 года. Площадь 54 м², "
+                "Продаётся панельная 2-комнатная квартира в доме 1989 года. Площадь 54 м², "
                 "5 этаж из 9. Свежий косметический ремонт, пластиковые окна, раздельный санузел. "
                 "Во дворе детская площадка, рядом школа и остановка транспорта. "
                 "Документы готовы к сделке."
             ),
             "image_url": "https://picsum.photos/seed/apt001/800/600",
+            "material": "Панель",
         },
         {
             "id": "test-apt-002",
@@ -64,11 +66,12 @@ def generate_test_listings() -> list[Listing]:
             "price": 89_500,
             "title": "1-комнатная квартира, 1 этаж, требуется ремонт",
             "description": (
-                "Однокомнатная квартира на первом этаже. Требуется полный ремонт. "
+                "Продаётся однокомнатная квартира в кирпичном доме, первый этаж. Требуется полный ремонт. "
                 "Площадь и год постройки дома в объявлении не указаны. "
                 "Срочная продажа, торг уместен."
             ),
             "image_url": "https://picsum.photos/seed/apt002/800/600",
+            "material": "Кирпич",
         },
         {
             "id": "test-house-001",

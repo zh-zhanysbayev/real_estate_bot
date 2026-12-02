@@ -32,6 +32,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from core.categories import CATEGORY_LABELS
 from core.checklist import CardChecker
 from core.llm import LLMError, LLMHub
 from core.settings import load_settings
@@ -51,13 +52,31 @@ class RejectFlow(StatesGroup):
 
 
 class SettingsFlow(StatesGroup):
+    category = State()
+    material = State()  # только для квартиры
     area = State()
-    balcony = State()
-    bathroom = State()
+    balcony = State()  # только для квартиры
+    bathroom = State()  # только для квартиры
 
 
-# Строка критериев в data/user_preferences.txt; причины отказов лежат в том же файле строками "- ...".
-CRITERIA_PREFIX = "Минимальная площадь:"
+# Варианты ответов в диалоге /settings. Ключ идёт в callback_data, подпись — на кнопке и в файле.
+SETTINGS_OPTIONS: dict[str, dict[str, str]] = {
+    "category": CATEGORY_LABELS,
+    "material": {
+        "brick": "Кирпич",
+        "panel": "Панель",
+        "monolith": "Монолит",
+        "block": "Блок",
+        "wood": "Дерево",
+        "any": "Не важно",
+    },
+}
+
+# data/user_preferences.txt: по одной строке критериев на категорию ("Категория: Квартира. ...")
+# и строки с причинами отказов ("- ..."). Старый формат без категории ("Минимальная площадь: ...")
+# считается критериями квартиры и заменяется при её сохранении.
+CATEGORY_LINE_PREFIX = "Категория:"
+LEGACY_CRITERIA_PREFIX = "Минимальная площадь:"
 
 _AREA_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:м2|м²|кв\.?\s*м\.?|m2)?")
 _YES = {"да", "д", "yes", "y", "+", "нужен", "обязателен"}
@@ -80,6 +99,39 @@ def parse_yes_no(text: str) -> str | None:
     if answer in _NO:
         return "нет"
     return None
+
+
+def options_keyboard(kind: str, per_row: int = 3) -> InlineKeyboardMarkup:
+    """Кнопки вариантов из SETTINGS_OPTIONS[kind]; callback_data = 'set:<kind>:<key>'."""
+    buttons = [
+        InlineKeyboardButton(text=label, callback_data=f"set:{kind}:{key}")
+        for key, label in SETTINGS_OPTIONS[kind].items()
+    ]
+    rows = [buttons[i : i + per_row] for i in range(0, len(buttons), per_row)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def match_option(kind: str, text: str) -> str | None:
+    """Ключ варианта по набранной подписи ('кирпич' -> 'brick'); если не нашли — None."""
+    wanted = text.strip().casefold()
+    return next((k for k, label in SETTINGS_OPTIONS[kind].items() if label.casefold() == wanted), None)
+
+
+def build_criteria_line(data: dict[str, Any]) -> str:
+    """Строка критериев для user_preferences.txt.
+
+    Квартира: "Категория: Квартира. Материал: Монолит. Минимальная площадь: 50. Балкон: да. Раздельный санузел: да."
+    Остальные категории: "Категория: Дом. Минимальная площадь: 100."
+    """
+    category = data["category"]
+    parts = [f"{CATEGORY_LINE_PREFIX} {CATEGORY_LABELS[category]}"]
+    if category == "apartment":
+        parts.append(f"Материал: {SETTINGS_OPTIONS['material'][data['material']]}")
+    parts.append(f"Минимальная площадь: {data['area']}")
+    if category == "apartment":
+        parts.append(f"Балкон: {data['balcony']}")
+        parts.append(f"Раздельный санузел: {data['bathroom']}")
+    return ". ".join(parts) + "."
 
 
 def listing_key(listing_id: str) -> str:
@@ -158,6 +210,15 @@ class Manager:
         # Ответы в диалогах: команды (/show, /start, ...) сюда не попадают и отменяют диалог.
         not_command = ~F.text.startswith("/")
         self.router.message.register(self.on_reject_reason, RejectFlow.waiting_reason, F.text, not_command)
+        self.router.callback_query.register(
+            self.on_settings_category, SettingsFlow.category, F.data.startswith("set:category:")
+        )
+        self.router.callback_query.register(
+            self.on_settings_material, SettingsFlow.material, F.data.startswith("set:material:")
+        )
+        # Если вместо кнопки пользователь набрал текст (например, "кирпич").
+        self.router.message.register(self.on_settings_category_text, SettingsFlow.category, F.text, not_command)
+        self.router.message.register(self.on_settings_material_text, SettingsFlow.material, F.text, not_command)
         self.router.message.register(self.on_settings_area, SettingsFlow.area, F.text, not_command)
         self.router.message.register(self.on_settings_balcony, SettingsFlow.balcony, F.text, not_command)
         self.router.message.register(self.on_settings_bathroom, SettingsFlow.bathroom, F.text, not_command)
@@ -223,16 +284,30 @@ class Manager:
             async with aiofiles.open(self.preferences_path, "a", encoding="utf-8") as f:
                 await f.write(f"- {reason}\n")
 
-    async def _save_criteria(self, line: str) -> None:
-        """Заменяет строку критериев в user_preferences.txt, сохраняя причины отказов ("- ...")."""
+    async def _save_criteria(self, category: str, line: str) -> None:
+        """Сохраняет критерии категории в user_preferences.txt.
+
+        Заменяет прежнюю строку этой же категории; критерии других категорий и причины отказов
+        ("- ...") остаются. Критерии идут первыми, причины отказов — после них.
+        """
+        own_prefix = f"{CATEGORY_LINE_PREFIX} {CATEGORY_LABELS[category]}."
+
+        def is_criteria(ln: str) -> bool:
+            return ln.startswith(CATEGORY_LINE_PREFIX) or ln.startswith(LEGACY_CRITERIA_PREFIX)
+
+        def is_replaced(ln: str) -> bool:
+            return ln.startswith(own_prefix) or (category == "apartment" and ln.startswith(LEGACY_CRITERIA_PREFIX))
+
         async with self._file_lock:
             self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 async with aiofiles.open(self.preferences_path, encoding="utf-8") as f:
-                    old_lines = (await f.read()).splitlines()
+                    old_lines = [ln for ln in (await f.read()).splitlines() if ln.strip()]
             except FileNotFoundError:
                 old_lines = []
-            lines = [line] + [ln for ln in old_lines if ln.strip() and not ln.startswith(CRITERIA_PREFIX)]
+            criteria = [ln for ln in old_lines if is_criteria(ln) and not is_replaced(ln)] + [line]
+            reasons = [ln for ln in old_lines if not is_criteria(ln)]
+            lines = criteria + reasons
             tmp = self.preferences_path.with_suffix(".txt.tmp")
             async with aiofiles.open(tmp, "w", encoding="utf-8") as f:
                 await f.write("\n".join(lines) + "\n")
@@ -331,8 +406,61 @@ class Manager:
             await message.answer("Новых объявлений пока нет.")
 
     async def on_settings(self, message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(SettingsFlow.category)
+        await message.answer("Категория недвижимости?", reply_markup=options_keyboard("category"))
+
+    async def _choose_category(self, target: Message, state: FSMContext, key: str) -> None:
+        await state.update_data(category=key)
+        if key == "apartment":  # ветка «Квартира»: материал -> площадь -> балкон -> санузел
+            await state.set_state(SettingsFlow.material)
+            await target.answer("Материал дома?", reply_markup=options_keyboard("material"))
+        else:  # остальные категории: только минимальная площадь
+            await state.set_state(SettingsFlow.area)
+            await target.answer("Минимальная площадь (м2)?")
+
+    async def _choose_material(self, target: Message, state: FSMContext, key: str) -> None:
+        await state.update_data(material=key)
         await state.set_state(SettingsFlow.area)
-        await message.answer("Минимальная площадь (м2)?")
+        await target.answer("Минимальная площадь (м2)?")
+
+    async def on_settings_category(self, callback: CallbackQuery, state: FSMContext) -> None:
+        key = (callback.data or "").split(":", 2)[-1]
+        if key not in SETTINGS_OPTIONS["category"] or not isinstance(callback.message, Message):
+            await callback.answer()
+            return
+        await callback.answer()
+        await self._remove_buttons(callback)
+        await self._choose_category(callback.message, state, key)
+
+    async def on_settings_material(self, callback: CallbackQuery, state: FSMContext) -> None:
+        key = (callback.data or "").split(":", 2)[-1]
+        if key not in SETTINGS_OPTIONS["material"] or not isinstance(callback.message, Message):
+            await callback.answer()
+            return
+        await callback.answer()
+        await self._remove_buttons(callback)
+        await self._choose_material(callback.message, state, key)
+
+    async def on_settings_category_text(self, message: Message, state: FSMContext) -> None:
+        key = match_option("category", message.text or "")
+        if key is None:
+            await message.answer("Выберите категорию кнопкой ниже", reply_markup=options_keyboard("category"))
+            return
+        await self._choose_category(message, state, key)
+
+    async def on_settings_material_text(self, message: Message, state: FSMContext) -> None:
+        key = match_option("material", message.text or "")
+        if key is None:
+            await message.answer("Выберите материал кнопкой ниже", reply_markup=options_keyboard("material"))
+            return
+        await self._choose_material(message, state, key)
+
+    async def _finish_settings(self, message: Message, state: FSMContext, data: dict[str, Any]) -> None:
+        line = build_criteria_line(data)
+        await self._save_criteria(data["category"], line)
+        await state.clear()
+        await message.answer(f"Сохранил: {line}")
 
     async def on_settings_area(self, message: Message, state: FSMContext) -> None:
         area = parse_area(message.text or "")
@@ -340,6 +468,10 @@ class Manager:
             await message.answer("Введите число, например: 50")
             return
         await state.update_data(area=area)
+        data = await state.get_data()
+        if data.get("category") != "apartment":
+            await self._finish_settings(message, state, data)
+            return
         await state.set_state(SettingsFlow.balcony)
         await message.answer("Обязателен ли балкон (да/нет)?")
 
@@ -357,11 +489,8 @@ class Manager:
         if answer is None:
             await message.answer("Ответьте «да» или «нет»")
             return
-        data = await state.get_data()
-        line = f"{CRITERIA_PREFIX} {data['area']}. Балкон: {data['balcony']}. Раздельный санузел: {answer}."
-        await self._save_criteria(line)
-        await state.clear()
-        await message.answer(f"Сохранил: {line}")
+        await state.update_data(bathroom=answer)
+        await self._finish_settings(message, state, await state.get_data())
 
     @staticmethod
     async def _remove_buttons(callback: CallbackQuery) -> None:
