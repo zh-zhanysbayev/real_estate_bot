@@ -7,11 +7,11 @@
   },
 
   "analyst": {
-    "default":    {"provider": "openrouter", "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free", "api_key_env": "OPENROUTER_API_KEY"},
-    "apartment":  {"provider": "openrouter", "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free", "api_key_env": "OPENROUTER_API_KEY"},
-    "house":      {"provider": "openrouter", "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free", "api_key_env": "OPENROUTER_API_KEY"},
+    "default":    {"provider": "openrouter", "model_name": "nvidia/nemotron-3.5-super-vl:free", "api_key_env": "OPENROUTER_API_KEY"},
+    "apartment":  {"provider": "openrouter", "model_name": "nvidia/nemotron-3.5-super-vl:free", "api_key_env": "OPENROUTER_API_KEY"},
+    "house":      {"provider": "openrouter", "model_name": "nvidia/nemotron-3.5-super-vl:free", "api_key_env": "OPENROUTER_API_KEY"},
     "land":       {"provider": "google",     "model_name": "gemini-3.5-flash",                       "api_key_env": "GOOGLE_API_KEY"},
-    "commercial": {"provider": "openrouter", "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free", "api_key_env": "OPENROUTER_API_KEY"}
+    "commercial": {"provider": "openrouter", "model_name": "nvidia/nemotron-3.5-super-vl:free", "api_key_env": "OPENROUTER_API_KEY"}
   },
 
   "vision": {
@@ -23,6 +23,6 @@
   },
 
   "checker": {
-    "default":    {"provider": "openrouter", "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free", "api_key_env": "OPENROUTER_API_KEY"}
+    "default":    {"provider": "openrouter", "model_name": "nvidia/nemotron-3.5-super-vl:free", "api_key_env": "OPENROUTER_API_KEY"}
   }
 }
