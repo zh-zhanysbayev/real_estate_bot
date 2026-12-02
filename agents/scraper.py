@@ -1,9 +1,11 @@
 """Агент 1 — Сканер объявлений.
 
 Сейчас работает в режиме генерации тестовых данных: создаёт 5 объявлений
-(2 квартиры, дом, участок, коммерция) и сохраняет их в data/raw_listings.json.
+(2 квартиры, дом, участок, коммерция) из разных городов и сохраняет их в data/raw_listings.json.
 Реальные источники (сайты через Playwright, Instagram) подключаются позже
 без изменения формата выходного файла.
+
+Города поиска берутся из data/user_preferences.txt (шаг «Город» в /settings).
 
 Запуск:  python -m agents.scraper
 """
@@ -18,10 +20,13 @@ from typing import Literal, NotRequired, TypedDict
 
 import aiofiles
 
+from core.preferences import cities_from_text
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RAW_LISTINGS_PATH = PROJECT_ROOT / "data" / "raw_listings.json"
+PREFERENCES_PATH = PROJECT_ROOT / "data" / "user_preferences.txt"
 
 Category = Literal["apartment", "house", "land", "commercial", "garage"]
 
@@ -29,26 +34,37 @@ Category = Literal["apartment", "house", "land", "commercial", "garage"]
 class Listing(TypedDict):
     id: str
     category: Category  # ключ для выбора промпта и модели
+    city: str  # название города: Алматы, Астана, ...
+    lat: float  # координаты объекта (для ссылки на карту 2ГИС)
+    lon: float
     price: int  # цена объекта, целое число
     title: str
     description: str
     image_url: str
     material: NotRequired[str]  # материал дома (пока только у квартир): Кирпич, Панель, Монолит...
+    condition: NotRequired[str]  # состояние (у домов): Свежий ремонт, Косметика, ...
+    heating: NotRequired[str]  # отопление (у домов): Газ, Центральное, ...
+    purpose: NotRequired[str]  # назначение (у коммерции): Магазин/Бутик, Офис, ...
 
 
 # --------------------------------------------------------------------------- #
 # Тестовые данные
 # --------------------------------------------------------------------------- #
 def generate_test_listings() -> list[Listing]:
-    """Возвращает 5 тестовых объявлений: 2 квартиры, дом, участок, коммерция.
+    """Возвращает 5 тестовых объявлений: 3 из Алматы и 2 из Астаны.
 
-    Часть данных намеренно не указана в описаниях (например, категория земель
-    у участка), чтобы проверять, что аналитик не выдумывает факты.
+    Города намеренно перемешаны, и фильтрации по городу пользователя здесь нет: так можно
+    проверить, что Аналитик ставит рейтинг 1 объявлениям из «чужого» города. Часть данных
+    тоже намеренно не указана (категория земель, аренда у коммерции, площадь у второй квартиры),
+    чтобы проверять, что аналитик не выдумывает факты. Координаты приблизительные.
     """
     return [
         {
             "id": "test-apt-001",
             "category": "apartment",
+            "city": "Алматы",
+            "lat": 43.2280,
+            "lon": 76.9286,
             "price": 125_000,
             "title": "2-комнатная квартира, 54 м², 5/9 этаж",
             "description": (
@@ -63,6 +79,9 @@ def generate_test_listings() -> list[Listing]:
         {
             "id": "test-apt-002",
             "category": "apartment",
+            "city": "Астана",
+            "lat": 51.1282,
+            "lon": 71.4304,
             "price": 89_500,
             "title": "1-комнатная квартира, 1 этаж, требуется ремонт",
             "description": (
@@ -76,6 +95,9 @@ def generate_test_listings() -> list[Listing]:
         {
             "id": "test-house-001",
             "category": "house",
+            "city": "Алматы",
+            "lat": 43.1850,
+            "lon": 76.9580,
             "price": 210_000,
             "title": "Кирпичный дом 140 м² на участке 8 соток",
             "description": (
@@ -85,10 +107,16 @@ def generate_test_listings() -> list[Listing]:
                 "в доме можно жить сразу."
             ),
             "image_url": "https://picsum.photos/seed/house001/800/600",
+            "material": "Кирпич",
+            "condition": "Свежий ремонт",
+            "heating": "Газ",
         },
         {
             "id": "test-land-001",
             "category": "land",
+            "city": "Астана",
+            "lat": 51.0850,
+            "lon": 71.3600,
             "price": 35_000,
             "title": "Земельный участок 10 соток",
             "description": (
@@ -101,6 +129,9 @@ def generate_test_listings() -> list[Listing]:
         {
             "id": "test-com-001",
             "category": "commercial",
+            "city": "Алматы",
+            "lat": 43.2389,
+            "lon": 76.9455,
             "price": 340_000,
             "title": "Торговое помещение 75 м² на первой линии",
             "description": (
@@ -109,6 +140,7 @@ def generate_test_listings() -> list[Listing]:
                 "Размер арендной платы в объявлении не указан."
             ),
             "image_url": "https://picsum.photos/seed/com001/800/600",
+            "purpose": "Магазин/Бутик",
         },
     ]
 
@@ -152,8 +184,29 @@ async def save_listings(listings: list[Listing], path: Path = RAW_LISTINGS_PATH)
     logger.info("Saved %d listings to %s", len(listings), path)
 
 
-async def run_scanner() -> list[Listing]:
-    """Точка входа агента: собирает объявления и сохраняет их в raw_listings.json."""
+async def load_search_cities(path: Path = PREFERENCES_PATH) -> list[str]:
+    """Города, выбранные пользователем в /settings (пустой список, если предпочтений нет)."""
+    try:
+        async with aiofiles.open(path, encoding="utf-8") as f:
+            return cities_from_text(await f.read())
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        logger.warning("Cannot read %s: %s", path, e)
+        return []
+
+
+async def run_scanner(cities: list[str] | None = None) -> list[Listing]:
+    """Точка входа агента: собирает объявления и сохраняет их в raw_listings.json.
+
+    cities — где искать; если не задано, берётся из предпочтений пользователя. Реальные
+    источники будут использовать этот список как параметр поиска. Тестовый генератор его
+    не применяет (см. generate_test_listings).
+    """
+    if cities is None:
+        cities = await load_search_cities()
+    logger.info("Scanner: search cities: %s", ", ".join(cities) if cities else "not set")
+
     listings = generate_test_listings()
     await save_listings(listings)
     return listings

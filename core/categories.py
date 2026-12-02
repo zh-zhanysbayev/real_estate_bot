@@ -1,4 +1,4 @@
-"""Единый список категорий недвижимости.
+"""Единый список категорий недвижимости и полей объявления.
 
 Ключ категории = имя файла промпта prompts/categories/{key}.md = ключ в config/models.json.
 Новая категория: добавить сюда + создать файл промпта (модель при необходимости задать в models.json,
@@ -16,3 +16,18 @@ CATEGORY_LABELS: dict[str, str] = {
 }
 
 CATEGORIES: tuple[str, ...] = tuple(CATEGORY_LABELS)
+
+# Поля объявления, которые видят модели (Аналитик и контролёр чек-листа); пустые пропускаются.
+# image_url передаётся отдельно, lat/lon нужны только для ссылки на карту.
+LISTING_FIELDS_FOR_LLM: tuple[str, ...] = (
+    "id",
+    "category",
+    "city",
+    "price",
+    "title",
+    "description",
+    "material",
+    "condition",
+    "heating",
+    "purpose",
+)

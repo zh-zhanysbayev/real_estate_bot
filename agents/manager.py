@@ -5,6 +5,9 @@
   ✅ В избранное  -> data/favorites.json
   ❌ Отклонить    -> бот спрашивает причину -> data/user_preferences.txt
 
+/settings — пошаговая анкета (город, категория, параметры категории) с кнопками «Пропустить»
+и «Назад»; итог — одна строка критериев в data/user_preferences.txt.
+
 Состояние (рядом с остальными данными, всё в data/):
   subscribers.json   — чаты, нажавшие /start
   sent_listings.json — уже отправленные карточки по чатам (не шлём повторно; из него же
@@ -20,6 +23,7 @@ import json
 import logging
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,7 +38,9 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from core.categories import CATEGORY_LABELS
 from core.checklist import CardChecker
+from core.cities import CITY_INFO, canonical_city, twogis_url
 from core.llm import LLMError, LLMHub
+from core.preferences import criteria_category, is_criteria_line
 from core.settings import load_settings
 
 logger = logging.getLogger(__name__)
@@ -43,6 +49,7 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 CAPTION_LIMIT = 1024  # лимит подписи к фото в Telegram
 MAX_REASON_LENGTH = 300
+MAX_CITY_LENGTH = 40
 
 REJECT_PROMPT = "Почему отклонили? Напиши причину (например: 'нет балкона', 'первый этаж')"
 
@@ -52,17 +59,19 @@ class RejectFlow(StatesGroup):
 
 
 class SettingsFlow(StatesGroup):
-    category = State()
-    material = State()  # только для квартиры
-    area = State()
-    balcony = State()  # только для квартиры
-    bathroom = State()  # только для квартиры
+    step = State()  # текущий шаг и ответы лежат в данных FSM: {"answers": {...}, "idx": 0}
 
 
-# Варианты ответов в диалоге /settings. Ключ идёт в callback_data, подпись — на кнопке и в файле.
+# --------------------------------------------------------------------------- #
+# /settings: варианты ответов и шаги анкеты
+# --------------------------------------------------------------------------- #
+# Ключ идёт в callback_data, подпись — на кнопке и в файле предпочтений.
+# Для шагов с кнопками ключ словаря = Step.key.
 SETTINGS_OPTIONS: dict[str, dict[str, str]] = {
+    "city": {**{info["slug"]: name for name, info in CITY_INFO.items()}, "other": "Другой"},
     "category": CATEGORY_LABELS,
-    "material": {
+    # Квартира
+    "apt_material": {
         "brick": "Кирпич",
         "panel": "Панель",
         "monolith": "Монолит",
@@ -70,17 +79,119 @@ SETTINGS_OPTIONS: dict[str, dict[str, str]] = {
         "wood": "Дерево",
         "any": "Не важно",
     },
+    "apt_balcony": {"yes": "Да", "no": "Нет"},
+    "apt_bathroom": {"yes": "Да", "no": "Нет"},
+    # Дом / Дача
+    "house_type": {"house": "Дом", "part": "Часть дома", "dacha": "Дача"},
+    "house_material": {
+        "brick": "Кирпич",
+        "monolith": "Монолит",
+        "wood": "Дерево",
+        "panel": "Панель",
+        "adobe": "Саман",
+        "aerated": "Газоблок",
+    },
+    "house_condition": {
+        "fresh": "Свежий ремонт",
+        "cosmetic": "Косметика",
+        "needs_repair": "Нужен ремонт",
+        "rough": "Черновая",
+        "demolition": "Под снос",
+    },
+    "house_heating": {
+        "central": "Центральное",
+        "gas": "Газ",
+        "solid": "Твердое",
+        "liquid": "Жидкое",
+        "electric": "Электричество",
+    },
+    "house_area": {"100": "от 100 м²", "150": "от 150 м²", "200": "от 200 м²"},
+    "house_plot": {"5": "от 5 соток", "10": "от 10 соток", "15": "от 15 соток"},
+    # Участок
+    "land_area": {"5": "от 5 соток", "10": "от 10 соток", "15": "от 15 соток", "20": "от 20 соток"},
+    "land_purpose": {
+        "izhs": "ИЖС",
+        "garden": "Садоводство",
+        "commercial": "Коммерческое",
+        "dacha": "Дачное",
+    },
+    # Коммерция
+    "com_purpose": {
+        "office": "Офис",
+        "shop": "Магазин/Бутик",
+        "warehouse": "Склад",
+        "food": "Общепит",
+        "free": "Свободное",
+    },
+    "com_placement": {
+        "business_center": "Бизнес-центр",
+        "residential": "Жилой дом/ЖК",
+        "standalone": "Отдельностоящее",
+    },
+    "com_area": {"50": "от 50 м²", "100": "от 100 м²", "200": "от 200 м²"},
+    # Гараж
+    "garage_type": {"garage": "Гараж", "parking": "Паркинг"},
+    "garage_area": {"15": "от 15 м²", "20": "от 20 м²"},
 }
 
-# data/user_preferences.txt: по одной строке критериев на категорию ("Категория: Квартира. ...")
-# и строки с причинами отказов ("- ..."). Старый формат без категории ("Минимальная площадь: ...")
-# считается критериями квартиры и заменяется при её сохранении.
-CATEGORY_LINE_PREFIX = "Категория:"
-LEGACY_CRITERIA_PREFIX = "Минимальная площадь:"
+
+@dataclass(frozen=True)
+class Step:
+    key: str  # ключ ответа в FSM и в callback_data
+    label: str  # название параметра в строке файла ("Материал")
+    question: str
+    kind: str = "choice"  # "choice" — кнопки, "number" — число текстом, "text" — произвольный текст
+    can_skip: bool = True
+
+
+STEP_CITY = Step("city", "Город", "Город?")
+STEP_CITY_NAME = Step("city_name", "Город", "Введите название города", kind="text")
+STEP_CATEGORY = Step("category", "Категория", "Категория недвижимости?", can_skip=False)
+
+# Шаги после выбора категории (порядок = порядок параметров в строке файла).
+CATEGORY_STEPS: dict[str, list[Step]] = {
+    "apartment": [
+        Step("apt_material", "Материал", "Материал дома?"),
+        Step("apt_area", "Минимальная площадь", "Минимальная площадь (м2)?", kind="number"),
+        Step("apt_balcony", "Балкон", "Обязателен ли балкон?"),
+        Step("apt_bathroom", "Раздельный санузел", "Раздельный санузел?"),
+    ],
+    "house": [
+        Step("house_type", "Тип", "Тип?"),
+        Step("house_material", "Материал", "Материал?"),
+        Step("house_condition", "Состояние", "Состояние?"),
+        Step("house_heating", "Отопление", "Отопление?"),
+        Step("house_area", "Площадь дома", "Площадь дома?"),
+        Step("house_plot", "Площадь участка", "Площадь участка?"),
+    ],
+    "land": [
+        Step("land_area", "Площадь", "Площадь участка?"),
+        Step("land_purpose", "Назначение", "Назначение?"),
+    ],
+    "commercial": [
+        Step("com_purpose", "Назначение", "Назначение?"),
+        Step("com_placement", "Где размещён", "Где размещён объект?"),
+        Step("com_area", "Площадь", "Площадь?"),
+    ],
+    "garage": [
+        Step("garage_type", "Тип", "Тип?"),
+        Step("garage_area", "Площадь", "Площадь?"),
+    ],
+}
+
+
+def steps_for(answers: dict[str, Any]) -> list[Step]:
+    """Список шагов под текущие ответы: город [-> название города] -> категория -> шаги категории."""
+    steps = [STEP_CITY]
+    if answers.get("city") == "other":
+        steps.append(STEP_CITY_NAME)
+    steps.append(STEP_CATEGORY)
+    steps += CATEGORY_STEPS.get(answers.get("category") or "", [])
+    return steps
+
 
 _AREA_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:м2|м²|кв\.?\s*м\.?|m2)?")
-_YES = {"да", "д", "yes", "y", "+", "нужен", "обязателен"}
-_NO = {"нет", "н", "no", "n", "-", "не нужен", "не обязателен"}
+_CITY_NAME_RE = re.compile(r"[^\W\d_]{2}")  # хотя бы две буквы подряд
 
 
 def parse_area(text: str) -> str | None:
@@ -92,23 +203,12 @@ def parse_area(text: str) -> str | None:
     return str(int(value)) if value.is_integer() else str(value)
 
 
-def parse_yes_no(text: str) -> str | None:
-    answer = text.strip().lower().rstrip("!. ")
-    if answer in _YES:
-        return "да"
-    if answer in _NO:
-        return "нет"
-    return None
-
-
-def options_keyboard(kind: str, per_row: int = 3) -> InlineKeyboardMarkup:
-    """Кнопки вариантов из SETTINGS_OPTIONS[kind]; callback_data = 'set:<kind>:<key>'."""
-    buttons = [
-        InlineKeyboardButton(text=label, callback_data=f"set:{kind}:{key}")
-        for key, label in SETTINGS_OPTIONS[kind].items()
-    ]
-    rows = [buttons[i : i + per_row] for i in range(0, len(buttons), per_row)]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def clean_city_name(text: str) -> str | None:
+    """Название города из свободного текста: без точек и переносов, 'алматы' -> 'Алматы'."""
+    name = " ".join(text.replace(".", " ").split())[:MAX_CITY_LENGTH].strip()
+    if not _CITY_NAME_RE.search(name):
+        return None
+    return canonical_city(name)
 
 
 def match_option(kind: str, text: str) -> str | None:
@@ -117,23 +217,58 @@ def match_option(kind: str, text: str) -> str | None:
     return next((k for k, label in SETTINGS_OPTIONS[kind].items() if label.casefold() == wanted), None)
 
 
-def build_criteria_line(data: dict[str, Any]) -> str:
-    """Строка критериев для user_preferences.txt.
+def step_keyboard(step: Step, idx: int) -> InlineKeyboardMarkup:
+    """Кнопки вариантов шага + «Пропустить» и «Назад» (на первом шаге «Назад» нет)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if step.kind == "choice":
+        options = SETTINGS_OPTIONS[step.key]
+        buttons = [
+            InlineKeyboardButton(text=label, callback_data=f"set:{step.key}:{key}")
+            for key, label in options.items()
+        ]
+        per_row = 2 if any(len(label) > 12 for label in options.values()) else 3
+        rows += [buttons[i : i + per_row] for i in range(0, len(buttons), per_row)]
+    nav = []
+    if step.can_skip:
+        nav.append(InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"set:{step.key}:__skip"))
+    if idx > 0:
+        nav.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"set:{step.key}:__back"))
+    if nav:
+        rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-    Квартира: "Категория: Квартира. Материал: Монолит. Минимальная площадь: 50. Балкон: да. Раздельный санузел: да."
-    Остальные категории: "Категория: Дом. Минимальная площадь: 100."
+
+def _city_from_answers(answers: dict[str, Any]) -> str | None:
+    key = answers.get("city")
+    if key == "other":
+        return answers.get("city_name") or None
+    return SETTINGS_OPTIONS["city"].get(key) if key else None
+
+
+def build_criteria_line(answers: dict[str, Any]) -> str:
+    """Строка критериев для user_preferences.txt; пропущенные шаги в неё не попадают.
+
+    Дом:      "Город: Алматы. Категория: Дом. Тип: Дача. Состояние: Свежий ремонт. Отопление: Газ."
+    Квартира: "Город: Астана. Категория: Квартира. Материал: Монолит. Минимальная площадь: 50. Балкон: Да."
     """
-    category = data["category"]
-    parts = [f"{CATEGORY_LINE_PREFIX} {CATEGORY_LABELS[category]}"]
-    if category == "apartment":
-        parts.append(f"Материал: {SETTINGS_OPTIONS['material'][data['material']]}")
-    parts.append(f"Минимальная площадь: {data['area']}")
-    if category == "apartment":
-        parts.append(f"Балкон: {data['balcony']}")
-        parts.append(f"Раздельный санузел: {data['bathroom']}")
+    category = answers["category"]
+    parts = []
+    city = _city_from_answers(answers)
+    if city:
+        parts.append(f"Город: {city}")
+    parts.append(f"Категория: {CATEGORY_LABELS[category]}")
+    for step in CATEGORY_STEPS[category]:
+        value = answers.get(step.key)
+        if not value:
+            continue  # шаг пропущен
+        text = SETTINGS_OPTIONS[step.key].get(value, value) if step.kind == "choice" else value
+        parts.append(f"{step.label}: {text}")
     return ". ".join(parts) + "."
 
 
+# --------------------------------------------------------------------------- #
+# Карточка
+# --------------------------------------------------------------------------- #
 def listing_key(listing_id: str) -> str:
     """Ключ для callback_data (лимит Telegram — 64 байта вместе с префиксом 'fav:')."""
     return listing_id if len(listing_id.encode()) <= 56 else hashlib.sha1(listing_id.encode()).hexdigest()[:16]
@@ -151,17 +286,24 @@ def render_card(listing: dict[str, Any], *, html_mode: bool = True) -> str:
     title = esc(str(listing.get("title") or "Без названия"))
     summary = esc(str(listing.get("reasoning_summary") or "")[:1500])
     flags = [esc(str(f)) for f in (listing.get("flags") or [])]
-
+    city = esc(str(listing.get("city") or "не указан"))
     layout = listing.get("layout_analysis")  # есть только если анализировалось фото
+    map_url = twogis_url(listing.get("city"), listing.get("lat"), listing.get("lon"))
 
     lines = [
         f"📌 <b>{title}</b>" if html_mode else f"📌 {title}",
+        f"🏙 Город: {city}",
         f"💰 Цена: {esc(format_price(listing.get('price')))}",
         f"⭐ Рейтинг: {listing.get('rating')}/10",
     ]
     if isinstance(layout, str) and layout.strip():
         label = "<b>Планировка:</b>" if html_mode else "Планировка:"
         lines.append(f"🏠 {label} {esc(layout.strip())}")
+    if map_url:  # только для городов, для которых известна ссылка 2ГИС
+        if html_mode:
+            lines.append(f'🗺 <a href="{html.escape(map_url, quote=True)}">Открыть в 2ГИС</a>')
+        else:
+            lines.append(f"🗺 2ГИС: {map_url}")
     lines += ["", summary]
     if flags:
         lines += ["", "⚠️ <b>Флаги:</b>" if html_mode else "⚠️ Флаги:"]
@@ -210,18 +352,8 @@ class Manager:
         # Ответы в диалогах: команды (/show, /start, ...) сюда не попадают и отменяют диалог.
         not_command = ~F.text.startswith("/")
         self.router.message.register(self.on_reject_reason, RejectFlow.waiting_reason, F.text, not_command)
-        self.router.callback_query.register(
-            self.on_settings_category, SettingsFlow.category, F.data.startswith("set:category:")
-        )
-        self.router.callback_query.register(
-            self.on_settings_material, SettingsFlow.material, F.data.startswith("set:material:")
-        )
-        # Если вместо кнопки пользователь набрал текст (например, "кирпич").
-        self.router.message.register(self.on_settings_category_text, SettingsFlow.category, F.text, not_command)
-        self.router.message.register(self.on_settings_material_text, SettingsFlow.material, F.text, not_command)
-        self.router.message.register(self.on_settings_area, SettingsFlow.area, F.text, not_command)
-        self.router.message.register(self.on_settings_balcony, SettingsFlow.balcony, F.text, not_command)
-        self.router.message.register(self.on_settings_bathroom, SettingsFlow.bathroom, F.text, not_command)
+        self.router.callback_query.register(self.on_settings_button, SettingsFlow.step, F.data.startswith("set:"))
+        self.router.message.register(self.on_settings_text, SettingsFlow.step, F.text, not_command)
 
     # ------------------------------------------------------------ file helpers
     async def _read_json(self, path: Path, default: Any) -> Any:
@@ -287,17 +419,10 @@ class Manager:
     async def _save_criteria(self, category: str, line: str) -> None:
         """Сохраняет критерии категории в user_preferences.txt.
 
-        Заменяет прежнюю строку этой же категории; критерии других категорий и причины отказов
-        ("- ...") остаются. Критерии идут первыми, причины отказов — после них.
+        Заменяет прежнюю строку этой же категории (в том числе старого формата); критерии других
+        категорий и причины отказов ("- ...") остаются. Критерии идут первыми, причины — после них.
         """
-        own_prefix = f"{CATEGORY_LINE_PREFIX} {CATEGORY_LABELS[category]}."
-
-        def is_criteria(ln: str) -> bool:
-            return ln.startswith(CATEGORY_LINE_PREFIX) or ln.startswith(LEGACY_CRITERIA_PREFIX)
-
-        def is_replaced(ln: str) -> bool:
-            return ln.startswith(own_prefix) or (category == "apartment" and ln.startswith(LEGACY_CRITERIA_PREFIX))
-
+        label = CATEGORY_LABELS[category]
         async with self._file_lock:
             self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -305,9 +430,9 @@ class Manager:
                     old_lines = [ln for ln in (await f.read()).splitlines() if ln.strip()]
             except FileNotFoundError:
                 old_lines = []
-            criteria = [ln for ln in old_lines if is_criteria(ln) and not is_replaced(ln)] + [line]
-            reasons = [ln for ln in old_lines if not is_criteria(ln)]
-            lines = criteria + reasons
+            criteria = [ln for ln in old_lines if is_criteria_line(ln) and criteria_category(ln) != label]
+            reasons = [ln for ln in old_lines if not is_criteria_line(ln)]
+            lines = criteria + [line] + reasons
             tmp = self.preferences_path.with_suffix(".txt.tmp")
             async with aiofiles.open(tmp, "w", encoding="utf-8") as f:
                 await f.write("\n".join(lines) + "\n")
@@ -399,98 +524,105 @@ class Manager:
         )
 
     async def on_show(self, message: Message, bot: Bot, state: FSMContext) -> None:
-        await state.clear()  # команда отменяет ожидание причины отказа
+        await state.clear()  # команда отменяет ожидание причины отказа и анкету
         await self._subscribe(message.chat.id)
         count = await self.send_new_cards(bot, message.chat.id)
         if count == 0:
             await message.answer("Новых объявлений пока нет.")
 
+    # -- /settings: анкета ---------------------------------------------------
     async def on_settings(self, message: Message, state: FSMContext) -> None:
         await state.clear()
-        await state.set_state(SettingsFlow.category)
-        await message.answer("Категория недвижимости?", reply_markup=options_keyboard("category"))
+        await state.set_state(SettingsFlow.step)
+        await state.update_data(answers={}, idx=0)
+        await self._ask(message, state)
 
-    async def _choose_category(self, target: Message, state: FSMContext, key: str) -> None:
-        await state.update_data(category=key)
-        if key == "apartment":  # ветка «Квартира»: материал -> площадь -> балкон -> санузел
-            await state.set_state(SettingsFlow.material)
-            await target.answer("Материал дома?", reply_markup=options_keyboard("material"))
-        else:  # остальные категории: только минимальная площадь
-            await state.set_state(SettingsFlow.area)
-            await target.answer("Минимальная площадь (м2)?")
-
-    async def _choose_material(self, target: Message, state: FSMContext, key: str) -> None:
-        await state.update_data(material=key)
-        await state.set_state(SettingsFlow.area)
-        await target.answer("Минимальная площадь (м2)?")
-
-    async def on_settings_category(self, callback: CallbackQuery, state: FSMContext) -> None:
-        key = (callback.data or "").split(":", 2)[-1]
-        if key not in SETTINGS_OPTIONS["category"] or not isinstance(callback.message, Message):
-            await callback.answer()
-            return
-        await callback.answer()
-        await self._remove_buttons(callback)
-        await self._choose_category(callback.message, state, key)
-
-    async def on_settings_material(self, callback: CallbackQuery, state: FSMContext) -> None:
-        key = (callback.data or "").split(":", 2)[-1]
-        if key not in SETTINGS_OPTIONS["material"] or not isinstance(callback.message, Message):
-            await callback.answer()
-            return
-        await callback.answer()
-        await self._remove_buttons(callback)
-        await self._choose_material(callback.message, state, key)
-
-    async def on_settings_category_text(self, message: Message, state: FSMContext) -> None:
-        key = match_option("category", message.text or "")
-        if key is None:
-            await message.answer("Выберите категорию кнопкой ниже", reply_markup=options_keyboard("category"))
-            return
-        await self._choose_category(message, state, key)
-
-    async def on_settings_material_text(self, message: Message, state: FSMContext) -> None:
-        key = match_option("material", message.text or "")
-        if key is None:
-            await message.answer("Выберите материал кнопкой ниже", reply_markup=options_keyboard("material"))
-            return
-        await self._choose_material(message, state, key)
-
-    async def _finish_settings(self, message: Message, state: FSMContext, data: dict[str, Any]) -> None:
-        line = build_criteria_line(data)
-        await self._save_criteria(data["category"], line)
-        await state.clear()
-        await message.answer(f"Сохранил: {line}")
-
-    async def on_settings_area(self, message: Message, state: FSMContext) -> None:
-        area = parse_area(message.text or "")
-        if area is None:
-            await message.answer("Введите число, например: 50")
-            return
-        await state.update_data(area=area)
+    async def _ask(self, target: Message, state: FSMContext) -> None:
+        """Задаёт вопрос текущего шага с кнопками."""
         data = await state.get_data()
-        if data.get("category") != "apartment":
-            await self._finish_settings(message, state, data)
-            return
-        await state.set_state(SettingsFlow.balcony)
-        await message.answer("Обязателен ли балкон (да/нет)?")
+        idx = data["idx"]
+        step = steps_for(data["answers"])[idx]
+        await target.answer(step.question, reply_markup=step_keyboard(step, idx))
 
-    async def on_settings_balcony(self, message: Message, state: FSMContext) -> None:
-        answer = parse_yes_no(message.text or "")
-        if answer is None:
-            await message.answer("Ответьте «да» или «нет»")
+    async def _apply_answer(self, target: Message, state: FSMContext, value: str | None) -> None:
+        """Записывает ответ (None = пропуск) и переходит к следующему шагу или завершает анкету."""
+        data = await state.get_data()
+        answers, idx = dict(data["answers"]), data["idx"]
+        answers[steps_for(answers)[idx].key] = value
+        idx += 1
+        if idx >= len(steps_for(answers)):  # шаги пересчитываются: ответ мог добавить новые
+            line = build_criteria_line(answers)
+            await self._save_criteria(answers["category"], line)
+            await state.clear()
+            await target.answer(f"Сохранил: {line}")
             return
-        await state.update_data(balcony=answer)
-        await state.set_state(SettingsFlow.bathroom)
-        await message.answer("Раздельный санузел (да/нет)?")
+        await state.update_data(answers=answers, idx=idx)
+        await self._ask(target, state)
 
-    async def on_settings_bathroom(self, message: Message, state: FSMContext) -> None:
-        answer = parse_yes_no(message.text or "")
-        if answer is None:
-            await message.answer("Ответьте «да» или «нет»")
+    async def _go_back(self, target: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        if data["idx"] > 0:
+            await state.update_data(idx=data["idx"] - 1)
+            await self._ask(target, state)
+
+    async def on_settings_button(self, callback: CallbackQuery, state: FSMContext) -> None:
+        if not isinstance(callback.message, Message) or not callback.data:
+            await callback.answer()
             return
-        await state.update_data(bathroom=answer)
-        await self._finish_settings(message, state, await state.get_data())
+        _, step_key, action = callback.data.split(":", 2)
+        data = await state.get_data()
+        steps = steps_for(data.get("answers", {}))
+        idx = data.get("idx", 0)
+        if idx >= len(steps) or steps[idx].key != step_key:  # кнопка от прошлого шага
+            await callback.answer("Эта кнопка уже неактуальна")
+            await self._remove_buttons(callback)
+            return
+        step = steps[idx]
+
+        if action == "__back":
+            if idx == 0:
+                await callback.answer()
+                return
+            await callback.answer()
+            await self._remove_buttons(callback)
+            await self._go_back(callback.message, state)
+        elif action == "__skip":
+            if not step.can_skip:
+                await callback.answer("Этот шаг пропустить нельзя", show_alert=True)
+                return
+            await callback.answer()
+            await self._remove_buttons(callback)
+            await self._apply_answer(callback.message, state, None)
+        elif step.kind == "choice" and action in SETTINGS_OPTIONS[step.key]:
+            await callback.answer()
+            await self._remove_buttons(callback)
+            await self._apply_answer(callback.message, state, action)
+        else:
+            await callback.answer()
+
+    async def on_settings_text(self, message: Message, state: FSMContext) -> None:
+        """Ответ текстом: число, название города или подпись кнопки («кирпич»)."""
+        data = await state.get_data()
+        steps = steps_for(data.get("answers", {}))
+        idx = data.get("idx", 0)
+        if idx >= len(steps):
+            return
+        step, text = steps[idx], message.text or ""
+
+        if step.kind == "number":
+            value = parse_area(text)
+            error = "Введите число, например: 50"
+        elif step.kind == "text":
+            value = clean_city_name(text)
+            error = "Введите название города буквами"
+        else:
+            value = match_option(step.key, text)
+            error = "Выберите вариант кнопкой ниже"
+
+        if value is None:
+            await message.answer(error, reply_markup=step_keyboard(step, idx))
+            return
+        await self._apply_answer(message, state, value)
 
     @staticmethod
     async def _remove_buttons(callback: CallbackQuery) -> None:
@@ -500,6 +632,7 @@ class Manager:
             except TelegramBadRequest:
                 pass  # сообщение устарело или кнопки уже убраны
 
+    # -- карточки ------------------------------------------------------------
     async def on_favorite(self, callback: CallbackQuery) -> None:
         if not isinstance(callback.message, Message) or not callback.data:
             await callback.answer()

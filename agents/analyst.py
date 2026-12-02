@@ -21,8 +21,9 @@ from typing import Any
 
 import aiofiles
 
-from core.categories import CATEGORIES, CATEGORY_LABELS
+from core.categories import CATEGORIES, LISTING_FIELDS_FOR_LLM
 from core.llm import LLMError, LLMHub, extract_json_object, extract_tag
+from core.preferences import filter_for_category
 from core.settings import load_settings
 
 logger = logging.getLogger(__name__)
@@ -40,11 +41,9 @@ PREFERENCES_TEMPLATE = """\
 
 Оценивай объявление с учетом этих предпочтений пользователя. \
 Если оно не подходит под критерии, ставь низкий рейтинг.
-Сверяй материал объекта с предпочтениями пользователя."""
-
-# Поля объявления, которые уходят в LLM как текст (пустые пропускаются).
-# image_url передаётся отдельной частью сообщения.
-LISTING_FIELDS_FOR_LLM = ("id", "category", "price", "title", "description", "material")
+Сверяй материал объекта с предпочтениями пользователя.
+Если город в объявлении не совпадает с городом в предпочтениях пользователя — ставь рейтинг 1. \
+Если в объявлении город не указан, не выдумывай его и отметь это в flags."""
 
 OUTPUT_FORMAT_INSTRUCTIONS = """\
 # Формат ответа (строго)
@@ -117,9 +116,8 @@ class Analyst:
     async def _load_preferences(self, category: str) -> str:
         """Предпочтения пользователя из data/user_preferences.txt ("" если файла нет).
 
-        Строки критериев других категорий ("Категория: Дом. ...") отбрасываются: условия для дома
-        не должны влиять на оценку квартиры. Строки без префикса "Категория:" (причины отказов)
-        остаются.
+        Строки критериев других категорий ("Город: Алматы. Категория: Дом. ...") отбрасываются:
+        условия для дома не должны влиять на оценку квартиры. Причины отказов остаются.
         """
         try:
             async with aiofiles.open(self.preferences_path, encoding="utf-8") as f:
@@ -129,14 +127,7 @@ class Analyst:
         except OSError as e:
             logger.warning("Cannot read %s: %s", self.preferences_path, e)
             return ""
-
-        own_prefix = f"Категория: {CATEGORY_LABELS.get(category, '')}."
-        lines = [
-            ln.strip()
-            for ln in text.splitlines()
-            if ln.strip() and (not ln.startswith("Категория:") or ln.startswith(own_prefix))
-        ]
-        return "\n".join(lines)
+        return filter_for_category(text, category)
 
     def _build_system_prompt(self, category: str, with_image: bool, preferences: str = "") -> str:
         if category not in CATEGORIES:

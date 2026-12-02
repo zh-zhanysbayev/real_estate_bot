@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.categories import LISTING_FIELDS_FOR_LLM
 from core.llm import LLMError, LLMHub, extract_json_object
 
 logger = logging.getLogger(__name__)
@@ -49,9 +50,8 @@ class CardChecker:
 
     async def check(self, listing: dict[str, Any], card_text: str) -> CheckResult:
         """Возвращает результат проверки. Если проверить не удалось — бросает LLMError."""
-        source = {
-            k: listing.get(k) for k in ("id", "category", "price", "title", "description")
-        }
+        # Те же поля, что видел Аналитик (в том числе город, который выводится в карточке).
+        source = {k: listing[k] for k in LISTING_FIELDS_FOR_LLM if listing.get(k) is not None}
         user = (
             "Исходное объявление:\n"
             + json.dumps(source, ensure_ascii=False, indent=2)
