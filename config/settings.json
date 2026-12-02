@@ -1,0 +1,5 @@
+{
+  "min_rating": 6,
+  "scan_interval_hours": 6,
+  "checklist_enabled": true
+}

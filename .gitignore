@@ -3,6 +3,8 @@
 
 # Runtime data (keep the folder itself via .gitkeep)
 data/*.json
+data/*.tmp
+data/*.txt
 
 # Python
 __pycache__/

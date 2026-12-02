@@ -1,0 +1,274 @@
+"""Агент 2 — Аналитик.
+
+Читает data/raw_listings.json, оценивает каждое объявление через LLM по промпту его
+категории (если есть фото — вместе с фото) и сохраняет в data/filtered_listings.json
+только те, у кого rating >= min_rating (config/settings.json).
+
+Модель и провайдер выбираются в config/models.json:
+  - есть фото  -> секция "vision" (модель должна уметь работать с изображениями);
+  - нет фото   -> секция "analyst".
+
+Запуск:  python -m agents.analyst
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import aiofiles
+
+from core.llm import LLMError, LLMHub, extract_json_object
+from core.settings import load_settings
+
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROMPTS_DIR = PROJECT_ROOT / "prompts"
+RAW_LISTINGS_PATH = PROJECT_ROOT / "data" / "raw_listings.json"
+FILTERED_LISTINGS_PATH = PROJECT_ROOT / "data" / "filtered_listings.json"
+PREFERENCES_PATH = PROJECT_ROOT / "data" / "user_preferences.txt"
+
+PREFERENCES_TEMPLATE = """\
+# Предпочтения пользователя
+
+{preferences}
+
+Оценивай объявление с учетом этих предпочтений пользователя. \
+Если оно не подходит под критерии, ставь низкий рейтинг."""
+
+CATEGORIES = ("apartment", "house", "land", "commercial")
+
+# Поля объявления, которые уходят в LLM как текст. image_url передаётся отдельной частью сообщения.
+LISTING_FIELDS_FOR_LLM = ("id", "category", "price", "title", "description")
+
+OUTPUT_FORMAT_INSTRUCTIONS = """\
+# Формат ответа (строго)
+
+Сначала подумай и запиши рассуждения в теге <размышление>...</размышление>.
+Затем выдай итог в теге <json>...</json>.
+
+Верни только JSON, без лишнего текста: внутри тега <json> должен быть один JSON-объект \
+без markdown-обёрток и комментариев, а вне двух тегов ничего писать не нужно.
+
+Структура JSON-объекта:
+{
+  "id": "<id объявления из входных данных>",
+  "rating": <целое число от 1 до 10>,
+  "reasoning_summary": "<краткая причина оценки, 1-3 предложения>",
+  "flags": ["<проблема 1>", "<проблема 2>"]
+}
+
+"flags" — массив коротких формулировок проблем и рисков (например: "нет площади", \
+"подозрительно дёшево"). Если проблем нет, верни пустой массив []. \
+Опирайся только на данные из объявления и не выдумывай недостающие факты.
+"""
+
+
+class AnalysisError(LLMError):
+    """Ошибка анализа одного объявления: оно пропускается, остальные продолжают обрабатываться."""
+
+
+class Analyst:
+    def __init__(
+        self,
+        hub: LLMHub | None = None,
+        min_rating: int | None = None,
+        prompts_dir: Path = PROMPTS_DIR,
+        preferences_path: Path = PREFERENCES_PATH,
+    ) -> None:
+        self.hub = hub or LLMHub()
+        self.min_rating = int(min_rating if min_rating is not None else load_settings()["min_rating"])
+        self.prompts_dir = prompts_dir
+        self.preferences_path = preferences_path
+        self._system_prompts: dict[tuple[str, bool], str] = {}
+
+    # ----------------------------------------------------------------- prompts
+    def _read_prompt(self, relative_path: str) -> str:
+        path = self.prompts_dir / relative_path
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise AnalysisError(f"cannot read prompt {path}: {e}") from e
+
+    async def _load_preferences(self) -> str:
+        """Предпочтения пользователя из data/user_preferences.txt ("" если файла нет)."""
+        try:
+            async with aiofiles.open(self.preferences_path, encoding="utf-8") as f:
+                return (await f.read()).strip()
+        except FileNotFoundError:
+            return ""
+        except OSError as e:
+            logger.warning("Cannot read %s: %s", self.preferences_path, e)
+            return ""
+
+    def _build_system_prompt(self, category: str, with_image: bool, preferences: str = "") -> str:
+        if category not in CATEGORIES:
+            raise AnalysisError(f"unknown category '{category}'")
+        key = (category, with_image)
+        if key not in self._system_prompts:  # кэшируется только неизменная часть промпта
+            parts = [self._read_prompt("system_base.md"), self._read_prompt(f"categories/{category}.md")]
+            if with_image:
+                parts.append(self._read_prompt("vision/photo_analysis.md"))
+            self._system_prompts[key] = "\n\n".join(parts)
+
+        sections = [self._system_prompts[key]]
+        if preferences:  # файл меняется во время работы бота, поэтому подмешиваем при каждом запросе
+            sections.append(PREFERENCES_TEMPLATE.format(preferences=preferences))
+        sections.append(OUTPUT_FORMAT_INSTRUCTIONS)
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _build_user_content(listing: dict[str, Any], image_url: str | None) -> str | list[dict[str, Any]]:
+        data = {k: listing.get(k) for k in LISTING_FIELDS_FOR_LLM}
+        text = "Оцени это объявление:\n\n" + json.dumps(data, ensure_ascii=False, indent=2)
+        if not image_url:
+            return text
+        # Мультимодальный формат OpenAI API.
+        return [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]
+
+    @staticmethod
+    def _valid_image_url(listing: dict[str, Any]) -> str | None:
+        url = listing.get("image_url")
+        if not isinstance(url, str) or not url.strip():
+            return None
+        url = url.strip()
+        if url.startswith(("http://", "https://", "data:image/")):
+            return url
+        logger.warning("[%s] ignoring unsupported image_url: %.60s", listing.get("id"), url)
+        return None
+
+    # ----------------------------------------------------------------- parsing
+    @staticmethod
+    def parse_response(text: str | None, listing_id: str) -> dict[str, Any]:
+        """Достаёт JSON из тега <json> и проверяет поля. Рассуждения игнорируются."""
+        try:
+            data = extract_json_object(text)
+        except LLMError as e:
+            raise AnalysisError(str(e)) from e
+
+        rating = data.get("rating")
+        if isinstance(rating, bool) or not isinstance(rating, (int, float)):
+            raise AnalysisError(f"'rating' is not a number: {rating!r}")
+        rating = round(rating)
+        if not 1 <= rating <= 10:
+            raise AnalysisError(f"'rating' out of range 1-10: {rating}")
+
+        summary = data.get("reasoning_summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise AnalysisError("'reasoning_summary' is missing or not a string")
+
+        flags = data.get("flags")
+        if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+            raise AnalysisError("'flags' is not a list of strings")
+
+        if data.get("id") != listing_id:
+            logger.warning(
+                "[%s] model returned id %r, using the listing's own id", listing_id, data.get("id")
+            )
+
+        # id всегда берём из исходного объявления, а не из ответа модели.
+        return {
+            "id": listing_id,
+            "rating": rating,
+            "reasoning_summary": summary.strip(),
+            "flags": flags,
+        }
+
+    # ---------------------------------------------------------------- analysis
+    async def _analyze(
+        self, listing: dict[str, Any], category: str, image_url: str | None
+    ) -> dict[str, Any]:
+        role = "vision" if image_url else "analyst"
+        model_cfg = self.hub.resolve(role, category)
+        preferences = await self._load_preferences()
+        messages = [
+            {
+                "role": "system",
+                "content": self._build_system_prompt(category, bool(image_url), preferences),
+            },
+            {"role": "user", "content": self._build_user_content(listing, image_url)},
+        ]
+        content = await self.hub.complete(model_cfg, messages)
+        return self.parse_response(content, str(listing.get("id", "<no id>")))
+
+    async def analyze_listing(self, listing: dict[str, Any]) -> dict[str, Any]:
+        """Оценивает одно объявление. При любой проблеме бросает LLMError (AnalysisError)."""
+        listing_id = str(listing.get("id", "<no id>"))
+        category = listing.get("category")
+        if not isinstance(category, str):
+            raise AnalysisError("listing has no category")
+
+        image_url = self._valid_image_url(listing)
+        if image_url:
+            try:
+                return await self._analyze(listing, category, image_url)
+            except LLMError as e:
+                # Фото может не загрузиться или модель не поддерживает картинки — не теряем объявление.
+                logger.warning("[%s] analysis with photo failed (%s); retrying text-only", listing_id, e)
+        return await self._analyze(listing, category, None)
+
+    async def _safe_analyze(self, listing: dict[str, Any]) -> dict[str, Any] | None:
+        """Обёртка: ошибка одного объявления не должна ронять весь пакет."""
+        listing_id = listing.get("id", "<no id>")
+        try:
+            analysis = await self.analyze_listing(listing)
+        except LLMError as e:
+            logger.error("[%s] skipped: %s", listing_id, e)
+            return None
+        except Exception:
+            logger.exception("[%s] skipped: unexpected error", listing_id)
+            return None
+        logger.info("[%s] rating=%s flags=%s", listing_id, analysis["rating"], analysis["flags"])
+        return {**listing, **analysis}
+
+    async def process_listings(
+        self,
+        input_path: Path = RAW_LISTINGS_PATH,
+        output_path: Path = FILTERED_LISTINGS_PATH,
+    ) -> list[dict[str, Any]]:
+        """raw_listings.json -> оценка -> фильтр rating >= min_rating -> filtered_listings.json.
+
+        В результат попадают исходные поля объявления плюс rating, reasoning_summary, flags.
+        Объявления, которые не удалось оценить, пропускаются.
+        """
+        try:
+            async with aiofiles.open(input_path, encoding="utf-8") as f:
+                listings = json.loads(await f.read())
+        except (OSError, json.JSONDecodeError) as e:
+            logger.error("Cannot read %s: %s", input_path, e)
+            return []
+        if not isinstance(listings, list):
+            logger.error("%s must contain a JSON array", input_path)
+            return []
+
+        outcomes = await asyncio.gather(*(self._safe_analyze(item) for item in listings))
+        analyzed = [r for r in outcomes if r is not None]
+        kept = [r for r in analyzed if r["rating"] >= self.min_rating]
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiofiles.open(output_path, "w", encoding="utf-8") as f:
+            await f.write(json.dumps(kept, ensure_ascii=False, indent=2))
+
+        logger.info(
+            "Done: %d listings, %d analyzed, %d failed, %d below min_rating=%d, %d saved to %s",
+            len(listings),
+            len(analyzed),
+            len(listings) - len(analyzed),
+            len(analyzed) - len(kept),
+            self.min_rating,
+            len(kept),
+            output_path,
+        )
+        return kept
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    asyncio.run(Analyst().process_listings())
