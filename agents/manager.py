@@ -100,13 +100,17 @@ def render_card(listing: dict[str, Any], *, html_mode: bool = True) -> str:
     summary = esc(str(listing.get("reasoning_summary") or "")[:1500])
     flags = [esc(str(f)) for f in (listing.get("flags") or [])]
 
+    layout = listing.get("layout_analysis")  # есть только если анализировалось фото
+
     lines = [
-        f"🏠 <b>{title}</b>" if html_mode else f"🏠 {title}",
+        f"📌 <b>{title}</b>" if html_mode else f"📌 {title}",
         f"💰 Цена: {esc(format_price(listing.get('price')))}",
         f"⭐ Рейтинг: {listing.get('rating')}/10",
-        "",
-        summary,
     ]
+    if isinstance(layout, str) and layout.strip():
+        label = "<b>Планировка:</b>" if html_mode else "Планировка:"
+        lines.append(f"🏠 {label} {esc(layout.strip())}")
+    lines += ["", summary]
     if flags:
         lines += ["", "⚠️ <b>Флаги:</b>" if html_mode else "⚠️ Флаги:"]
         lines += [f"• {f}" for f in flags]

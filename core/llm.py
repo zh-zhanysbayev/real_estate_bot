@@ -53,6 +53,13 @@ def extract_json_object(text: str | None) -> dict[str, Any]:
     return data
 
 
+def extract_tag(text: str, tag: str) -> str | None:
+    """Содержимое последнего блока <tag>...</tag> или None, если блока нет."""
+    pattern = rf"<{tag}>((?:(?!<{tag}>).)*?)</{tag}>"
+    matches = re.findall(pattern, text, re.DOTALL | re.IGNORECASE)
+    return matches[-1].strip() if matches else None
+
+
 class LLMHub:
     """Читает models.json, кэширует клиентов и выполняет запросы к моделям."""
 

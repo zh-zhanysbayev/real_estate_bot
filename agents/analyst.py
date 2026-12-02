@@ -21,7 +21,7 @@ from typing import Any
 
 import aiofiles
 
-from core.llm import LLMError, LLMHub, extract_json_object
+from core.llm import LLMError, LLMHub, extract_json_object, extract_tag
 from core.settings import load_settings
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,8 @@ LISTING_FIELDS_FOR_LLM = ("id", "category", "price", "title", "description")
 OUTPUT_FORMAT_INSTRUCTIONS = """\
 # Формат ответа (строго)
 
-Сначала подумай и запиши рассуждения в теге <размышление>...</размышление>.
+Сначала подумай и запиши рассуждения в теге <размышление>...</размышление>. \
+Пиши рассуждения кратко: длина ответа ограничена.
 Затем выдай итог в теге <json>...</json>.
 
 Верни только JSON, без лишнего текста: внутри тега <json> должен быть один JSON-объект \
@@ -66,6 +67,24 @@ OUTPUT_FORMAT_INSTRUCTIONS = """\
 "подозрительно дёшево"). Если проблем нет, верни пустой массив []. \
 Опирайся только на данные из объявления и не выдумывай недостающие факты.
 """
+
+# Добавляется к формату ответа только когда к запросу приложено фото.
+LAYOUT_FORMAT_INSTRUCTIONS = """\
+# Планировка (к объявлению приложено фото)
+
+Между </размышление> и <json> добавь блок <layout_analysis>...</layout_analysis> \
+с описанием планировки по фото (2-4 предложения). Это единственный дополнительный тег.
+В JSON-объект добавь ещё одно поле:
+  "layout_analysis": "<краткое описание планировки одной строкой, до 150 символов>"
+Если планировку по фото определить нельзя, значение поля — ровно \
+"Не удалось распознать планировку по фото". На рейтинг это не влияет.
+"""
+
+LAYOUT_USER_REQUEST = (
+    "К объявлению приложено фото. Проанализируй планировку по инструкции: опиши её в блоке "
+    "<layout_analysis> и верни краткую версию в поле layout_analysis JSON."
+)
+MAX_LAYOUT_LENGTH = 300
 
 
 class AnalysisError(LLMError):
@@ -119,6 +138,8 @@ class Analyst:
         if preferences:  # файл меняется во время работы бота, поэтому подмешиваем при каждом запросе
             sections.append(PREFERENCES_TEMPLATE.format(preferences=preferences))
         sections.append(OUTPUT_FORMAT_INSTRUCTIONS)
+        if with_image:
+            sections.append(LAYOUT_FORMAT_INSTRUCTIONS)
         return "\n\n".join(sections)
 
     @staticmethod
@@ -127,9 +148,9 @@ class Analyst:
         text = "Оцени это объявление:\n\n" + json.dumps(data, ensure_ascii=False, indent=2)
         if not image_url:
             return text
-        # Мультимодальный формат OpenAI API.
+        # Мультимодальный формат OpenAI API: текст + картинка, в тексте — просьба разобрать планировку.
         return [
-            {"type": "text", "text": text},
+            {"type": "text", "text": f"{text}\n\n{LAYOUT_USER_REQUEST}"},
             {"type": "image_url", "image_url": {"url": image_url}},
         ]
 
@@ -146,8 +167,29 @@ class Analyst:
 
     # ----------------------------------------------------------------- parsing
     @staticmethod
-    def parse_response(text: str | None, listing_id: str) -> dict[str, Any]:
-        """Достаёт JSON из тега <json> и проверяет поля. Рассуждения игнорируются."""
+    def _extract_layout(data: dict[str, Any], text: str | None) -> str | None:
+        """Планировка: поле JSON, а если его нет — содержимое блока <layout_analysis>.
+
+        Никогда не бросает исключений: проблемы с планировкой не должны ломать оценку.
+        """
+        value = data.get("layout_analysis")
+        if not isinstance(value, str) or not value.strip():
+            value = extract_tag(text or "", "layout_analysis")
+        if not value:
+            return None
+        value = " ".join(value.split())
+        if len(value) > MAX_LAYOUT_LENGTH:
+            value = value[: MAX_LAYOUT_LENGTH - 1].rstrip() + "…"
+        return value
+
+    @staticmethod
+    def parse_response(
+        text: str | None, listing_id: str, expect_layout: bool = False
+    ) -> dict[str, Any]:
+        """Достаёт JSON из тега <json> и проверяет поля. Рассуждения игнорируются.
+
+        expect_layout=True — к запросу было приложено фото, ищем layout_analysis.
+        """
         try:
             data = extract_json_object(text)
         except LLMError as e:
@@ -179,6 +221,7 @@ class Analyst:
             "rating": rating,
             "reasoning_summary": summary.strip(),
             "flags": flags,
+            "layout_analysis": Analyst._extract_layout(data, text) if expect_layout else None,
         }
 
     # ---------------------------------------------------------------- analysis
@@ -196,7 +239,9 @@ class Analyst:
             {"role": "user", "content": self._build_user_content(listing, image_url)},
         ]
         content = await self.hub.complete(model_cfg, messages)
-        return self.parse_response(content, str(listing.get("id", "<no id>")))
+        return self.parse_response(
+            content, str(listing.get("id", "<no id>")), expect_layout=bool(image_url)
+        )
 
     async def analyze_listing(self, listing: dict[str, Any]) -> dict[str, Any]:
         """Оценивает одно объявление. При любой проблеме бросает LLMError (AnalysisError)."""
