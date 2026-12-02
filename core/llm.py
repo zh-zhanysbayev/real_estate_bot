@@ -36,14 +36,37 @@ class LLMError(Exception):
     """Любая проблема с моделью: конфиг, ключ, запрос, формат ответа."""
 
 
-def extract_json_object(text: str | None) -> dict[str, Any]:
-    """Достаёт JSON-объект из тега <json>...</json>; всё остальное (рассуждения) игнорируется."""
+def _find_bare_json(text: str) -> str | None:
+    """Последний JSON-объект в тексте без тегов (ответ вида «Верни только JSON»)."""
+    decoder = json.JSONDecoder()
+    found: str | None = None
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            _, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            pos = text.find("{", pos + 1)
+            continue
+        found = text[pos:end]
+        pos = text.find("{", end)
+    return found
+
+
+def extract_json_object(text: str | None, allow_bare: bool = False) -> dict[str, Any]:
+    """Достаёт JSON-объект из тега <json>...</json>; всё остальное (рассуждения) игнорируется.
+
+    allow_bare=True — если тега нет, берётся последний JSON-объект из текста (в том числе
+    в ```json-обёртке). Нужен агентам, которых просят вернуть «только JSON».
+    """
     if not text:
         raise LLMError("empty response from model")
     matches = _JSON_TAG_RE.findall(text)
-    if not matches:
-        raise LLMError("no <json>...</json> block in response")
-    raw = _CODE_FENCE_RE.sub("", matches[-1].strip())  # на случай ```json внутри тега
+    if matches:
+        raw = _CODE_FENCE_RE.sub("", matches[-1].strip())  # на случай ```json внутри тега
+    else:
+        raw = _find_bare_json(text) if allow_bare else None
+        if raw is None:
+            raise LLMError("no <json>...</json> block in response")
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as e:
