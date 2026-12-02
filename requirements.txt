@@ -1,0 +1,6 @@
+aiogram>=3.0
+playwright
+openai
+python-dotenv
+apscheduler
+aiofiles

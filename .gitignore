@@ -1,0 +1,12 @@
+# Secrets
+.env
+
+# Runtime data (keep the folder itself via .gitkeep)
+data/*.json
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
