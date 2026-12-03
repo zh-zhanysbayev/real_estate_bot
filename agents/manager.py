@@ -82,6 +82,8 @@ SETTINGS_OPTIONS: dict[str, dict[str, str]] = {
     },
     "apt_balcony": {"yes": "Да", "no": "Нет"},
     "apt_bathroom": {"yes": "Да", "no": "Нет"},
+    # Быстрые кнопки года постройки; ключ = подпись = сам год (можно ввести и своё число текстом).
+    "apt_year": {"1970": "1970", "1980": "1980", "1990": "1990", "2000": "2000", "2010": "2010"},
     # Дом / Дача
     "house_type": {"house": "Дом", "part": "Часть дома", "dacha": "Дача"},
     "house_material": {
@@ -141,9 +143,13 @@ class Step:
     key: str  # ключ ответа в FSM и в callback_data
     label: str  # название параметра в строке файла ("Материал")
     question: str
-    kind: str = "choice"  # "choice" — кнопки, "number" — число текстом, "text" — произвольный текст
+    # "choice" — кнопки, "number" — число текстом, "text" — произвольный текст,
+    # "number_choice" — быстрые кнопки с числами и ввод своего числа текстом
+    kind: str = "choice"
     can_skip: bool = True
 
+
+CHOICE_KINDS = ("choice", "number_choice")  # шаги, у которых есть кнопки вариантов
 
 STEP_CITY = Step("city", "Город", "Город?")
 STEP_CITY_NAME = Step("city_name", "Город", "Введите название города", kind="text")
@@ -156,6 +162,8 @@ CATEGORY_STEPS: dict[str, list[Step]] = {
         Step("apt_area", "Минимальная площадь", "Минимальная площадь (м2)?", kind="number"),
         Step("apt_balcony", "Балкон", "Обязателен ли балкон?"),
         Step("apt_bathroom", "Раздельный санузел", "Раздельный санузел?"),
+        Step("apt_year", "Год постройки от", "Год постройки от?", kind="number_choice"),
+        Step("apt_kitchen", "Площадь кухни от", "Площадь кухни от (м²)?", kind="number"),
     ],
     "house": [
         Step("house_type", "Тип", "Тип?"),
@@ -204,6 +212,18 @@ def parse_area(text: str) -> str | None:
     return str(int(value)) if value.is_integer() else str(value)
 
 
+MIN_YEAR = 1800
+MAX_YEAR = 2100
+
+
+def parse_year(text: str) -> str | None:
+    """'1985' -> '1985'; не четырёхзначное число или год вне 1800-2100 -> None."""
+    cleaned = text.strip().lower().removesuffix("года").removesuffix("г.").removesuffix("г").strip()
+    if not re.fullmatch(r"\d{4}", cleaned) or not MIN_YEAR <= int(cleaned) <= MAX_YEAR:
+        return None
+    return cleaned
+
+
 def clean_city_name(text: str) -> str | None:
     """Название города из свободного текста: без точек и переносов, 'алматы' -> 'Алматы'."""
     name = " ".join(text.replace(".", " ").split())[:MAX_CITY_LENGTH].strip()
@@ -221,7 +241,7 @@ def match_option(kind: str, text: str) -> str | None:
 def step_keyboard(step: Step, idx: int) -> InlineKeyboardMarkup:
     """Кнопки вариантов шага + «Пропустить» и «Назад» (на первом шаге «Назад» нет)."""
     rows: list[list[InlineKeyboardButton]] = []
-    if step.kind == "choice":
+    if step.kind in CHOICE_KINDS:
         options = SETTINGS_OPTIONS[step.key]
         buttons = [
             InlineKeyboardButton(text=label, callback_data=f"set:{step.key}:{key}")
@@ -262,7 +282,7 @@ def build_criteria_line(answers: dict[str, Any]) -> str:
         value = answers.get(step.key)
         if not value:
             continue  # шаг пропущен
-        text = SETTINGS_OPTIONS[step.key].get(value, value) if step.kind == "choice" else value
+        text = SETTINGS_OPTIONS[step.key].get(value, value) if step.kind in CHOICE_KINDS else value
         parts.append(f"{step.label}: {text}")
     return ". ".join(parts) + "."
 
@@ -270,6 +290,10 @@ def build_criteria_line(answers: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- #
 # Карточка
 # --------------------------------------------------------------------------- #
+DEAL_GROUP_MONITORING = "monitoring"
+MONITORING_HEADER = "ТРЕБУЕТ МОНИТОРИНГА (год постройки старше)"
+
+
 def listing_key(listing_id: str) -> str:
     """Ключ для callback_data (лимит Telegram — 64 байта вместе с префиксом 'fav:')."""
     return listing_id if len(listing_id.encode()) <= 56 else hashlib.sha1(listing_id.encode()).hexdigest()[:16]
@@ -304,7 +328,10 @@ def render_card(listing: dict[str, Any], *, html_mode: bool = True) -> str:
     map_url = twogis_url(listing.get("city"), listing.get("lat"), listing.get("lon"))
     discount = listing.get("calculated_discount")
 
-    lines = [
+    lines = []
+    if listing.get("deal_group") == DEAL_GROUP_MONITORING:  # год постройки старше желаемого
+        lines += [f"⚠️ {bold(MONITORING_HEADER)}", ""]
+    lines += [
         f"📌 {bold(title)}",
         f"🏙 {bold('Город:')} {city}",
         f"💰 {bold('Цена:')} {esc(format_price(listing.get('price')))}",
@@ -675,7 +702,7 @@ class Manager:
             await callback.answer()
             await self._remove_buttons(callback)
             await self._apply_answer(callback.message, state, None)
-        elif step.kind == "choice" and action in SETTINGS_OPTIONS[step.key]:
+        elif step.kind in CHOICE_KINDS and action in SETTINGS_OPTIONS[step.key]:
             await callback.answer()
             await self._remove_buttons(callback)
             await self._apply_answer(callback.message, state, action)
@@ -694,6 +721,9 @@ class Manager:
         if step.kind == "number":
             value = parse_area(text)
             error = "Введите число, например: 50"
+        elif step.kind == "number_choice":  # кнопка с числом или своё число (год: 1960, 1995, ...)
+            value = parse_year(text)
+            error = f"Введите год числом от {MIN_YEAR} до {MAX_YEAR}, например: 1985"
         elif step.kind == "text":
             value = clean_city_name(text)
             error = "Введите название города буквами"

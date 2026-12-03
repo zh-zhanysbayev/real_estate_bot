@@ -28,6 +28,7 @@ from typing import Any
 
 import aiofiles
 import aiohttp
+from yarl import URL
 
 from core.categories import CATEGORIES, LISTING_FIELDS_FOR_LLM
 from core.llm import LLMError, LLMHub, extract_json_object
@@ -47,6 +48,7 @@ PREFERENCES_PATH = PROJECT_ROOT / "data" / "user_preferences.txt"
 VISION_USER_REQUEST = "Проанализируй приложенное фото объекта недвижимости и верни JSON."
 VISION_REQUEST_INTERVAL = 1.5  # секунд между стартами запросов к Vision Agent
 IMAGE_DOWNLOAD_TIMEOUT = 30.0
+IMAGE_DOWNLOAD_ATTEMPTS = 3
 MAX_IMAGE_BYTES = 8_000_000
 IMAGE_USER_AGENT = "real-estate-bot/0.1 (listing photo fetch)"
 VISION_UNKNOWN = "Не определить"
@@ -63,6 +65,13 @@ PREFERENCES_TEMPLATE = """\
 {preferences}
 
 Оценивай объявление с учетом этих предпочтений. Если оно не подходит под критерии, ставь низкий рейтинг."""
+
+# Группа объявления (поле deal_group в ответе Logic Agent):
+#   standard   — обычное объявление;
+#   monitoring — идеальное по всем параметрам, кроме года постройки (старше желаемого): не отсеивать;
+#   reject     — нарушает «не допускается» из промпта категории: рейтинг 1.
+DEAL_GROUPS = ("standard", "monitoring", "reject")
+DEFAULT_DEAL_GROUP = "standard"
 
 LOGIC_ATTEMPTS = 2  # повторный запрос только если ответ пустой или не разобрался (reasoning-модели)
 MAX_DEAL_REASON_LENGTH = 200
@@ -104,30 +113,49 @@ def valid_image_url(listing: dict[str, Any]) -> str | None:
 # =============================================================================
 # Шаг 1. Vision Agent
 # =============================================================================
+async def _download_image(url: str) -> tuple[str, bytes]:
+    timeout = aiohttp.ClientTimeout(total=IMAGE_DOWNLOAD_TIMEOUT)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": IMAGE_USER_AGENT}) as session:
+        # encoded=True: не перекодировать URL (aiohttp превращает %2C, %28 в , и (, а Wikimedia на такие
+        # ссылки отвечает 429); редиректы aiohttp выполняет сам.
+        async with session.get(URL(url, encoded=True)) as response:
+            response.raise_for_status()
+            mime = response.content_type.lower()
+            if not mime.startswith("image/"):
+                raise LLMError(f"image URL returned content-type {mime!r}")
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                data.extend(chunk)
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise LLMError(f"image is larger than {MAX_IMAGE_BYTES // 1_000_000} MB")
+            return mime, bytes(data)
+
+
 async def fetch_image_as_data_url(url: str) -> str:
     """Скачивает фото и возвращает data:-URL для отправки в модель.
 
     Провайдеры (например, Google) часто не могут сами скачать картинку по ссылке
     («Cannot fetch content from the provided URL»), поэтому скачиваем её сами.
+    На 429 и 5xx (например, лимиты Wikimedia) повторяем с нарастающей паузой.
     """
     if url.startswith("data:image/"):
         return url
-    timeout = aiohttp.ClientTimeout(total=IMAGE_DOWNLOAD_TIMEOUT)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": IMAGE_USER_AGENT}) as session:
-            async with session.get(url) as response:  # редиректы aiohttp выполняет сам
-                response.raise_for_status()
-                mime = response.content_type.lower()
-                if not mime.startswith("image/"):
-                    raise LLMError(f"image URL returned content-type {mime!r}")
-                data = bytearray()
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    data.extend(chunk)
-                    if len(data) > MAX_IMAGE_BYTES:
-                        raise LLMError(f"image is larger than {MAX_IMAGE_BYTES // 1_000_000} MB")
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        raise LLMError(f"cannot download image: {type(e).__name__}: {e}") from e
-    return f"data:{mime};base64,{base64.b64encode(bytes(data)).decode('ascii')}"
+    for attempt in range(1, IMAGE_DOWNLOAD_ATTEMPTS + 1):
+        try:
+            mime, data = await _download_image(url)
+            break
+        except aiohttp.ClientResponseError as e:
+            retryable = e.status == 429 or e.status >= 500
+            if retryable and attempt < IMAGE_DOWNLOAD_ATTEMPTS:
+                await asyncio.sleep(2.0 * attempt)
+                continue
+            raise LLMError(f"cannot download image: HTTP {e.status}") from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if attempt < IMAGE_DOWNLOAD_ATTEMPTS:
+                await asyncio.sleep(2.0 * attempt)
+                continue
+            raise LLMError(f"cannot download image: {type(e).__name__}: {e}") from e
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
 class VisionAgent:
@@ -301,10 +329,20 @@ class LogicAgent:
                 "[%s] model returned id %r, using the listing's own id", listing_id, data.get("id")
             )
 
+        deal_group = data.get("deal_group")
+        deal_group = deal_group.strip().lower() if isinstance(deal_group, str) else None
+        if deal_group not in DEAL_GROUPS:
+            if deal_group is not None:
+                logger.warning("[%s] unknown deal_group %r, using %r", listing_id, deal_group, DEFAULT_DEAL_GROUP)
+            deal_group = DEFAULT_DEAL_GROUP
+        if deal_group == "reject":  # запрещённое объявление всегда получает рейтинг 1
+            rating = 1
+
         # id всегда берём из исходного объявления, а не из ответа модели.
         return {
             "id": listing_id,
             "rating": rating,
+            "deal_group": deal_group,
             "reasoning_summary": summary.strip(),
             "flags": flags,
             "deal_reason": LogicAgent._extract_deal_reason(data),
@@ -417,7 +455,15 @@ class Analyst:
         outcomes = await asyncio.gather(*(self._safe_analyze(item) for item in listings))
         analyzed = [r for r in outcomes if r is not None]
         # Самые выгодные (наибольшая скидка к рынку) — в начале файла.
-        kept = sort_by_discount([r for r in analyzed if r["rating"] >= self.min_rating])
+        # «monitoring» проходит независимо от рейтинга: объявление идеально по всему, кроме года.
+        kept = sort_by_discount(
+            [
+                r
+                for r in analyzed
+                if r["deal_group"] != "reject"
+                and (r["rating"] >= self.min_rating or r["deal_group"] == "monitoring")
+            ]
+        )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         async with aiofiles.open(output_path, "w", encoding="utf-8") as f:

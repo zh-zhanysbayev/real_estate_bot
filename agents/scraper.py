@@ -1,7 +1,7 @@
 """Агент 1 — Сканер объявлений.
 
-Сейчас работает в режиме генерации тестовых данных: создаёт 6 объявлений
-(3 квартиры, дом, участок, коммерция) из разных городов и сохраняет их в data/raw_listings.json.
+Сейчас работает в режиме генерации тестовых данных: создаёт 8 объявлений
+(5 квартир, дом, участок, коммерция) из разных городов и сохраняет их в data/raw_listings.json.
 Реальные источники (сайты через Playwright, Instagram) подключаются позже
 без изменения формата выходного файла.
 
@@ -43,6 +43,12 @@ class Listing(TypedDict):
     description: str
     image_url: str
     material: NotRequired[str]  # материал дома (пока только у квартир): Кирпич, Панель, Монолит...
+    rooms: NotRequired[int]  # квартира: число комнат
+    area: NotRequired[float]  # квартира: общая площадь, м²
+    kitchen_area: NotRequired[float]  # квартира: площадь кухни, м²
+    floor: NotRequired[int]  # квартира: этаж
+    floors_total: NotRequired[int]  # квартира: этажей в доме
+    year_built: NotRequired[int]  # квартира: год постройки дома
     condition: NotRequired[str]  # состояние (у домов): Свежий ремонт, Косметика, ...
     heating: NotRequired[str]  # отопление (у домов): Газ, Центральное, ...
     purpose: NotRequired[str]  # назначение (у коммерции): Магазин/Бутик, Офис, ...
@@ -52,10 +58,10 @@ class Listing(TypedDict):
 # Тестовые данные
 # --------------------------------------------------------------------------- #
 def generate_test_listings() -> list[Listing]:
-    """Возвращает 6 тестовых объявлений: 4 из Алматы и 2 из Астаны.
+    """Возвращает 8 тестовых объявлений: 6 из Алматы и 2 из Астаны.
 
     У каждого есть avg_market_price. Скидка к средней у разных объявлений разная, чтобы покрыть все
-    статусы: 12.7% (супер), 13.3% (супер), 11.3% (супер), 6% (хорошая), 0% (рыночная), -6.7% (дорого).
+    статусы: 12.7%, 13.3%, 11.2% (супер), 6%, 6.7%, 9.1% (хорошая), 0% (рыночная), -6.7% (дорого).
 
     Города намеренно перемешаны, и фильтрации по городу пользователя здесь нет: так можно
     проверить, что Аналитик ставит рейтинг 1 объявлениям из «чужого» города. Часть данных
@@ -176,6 +182,67 @@ def generate_test_listings() -> list[Listing]:
                 "960px-T%C3%B6%C3%B6stuse_Street_%28Tallinn%29%2C_plattenbau_%282020-05-06%29.jpg"
             ),
             "material": "Кирпич",
+        },
+        {
+            # «Идеальная» квартира: кирпич, изолированные комнаты, газовая плита, раздельный
+            # санузел, два балкона, гардеробная. Фото кирпичного дома (Wikimedia Commons,
+            # Bellevue Apartment Building, Madison, CC BY-SA 2.0). deal_group: standard.
+            "id": "test-apt-004",
+            "category": "apartment",
+            "city": "Алматы",
+            "lat": 43.2420,
+            "lon": 76.9450,
+            "price": 42_000_000,
+            "avg_market_price": 45_000_000,
+            "title": "2-комнатная квартира, 65 м², 3/5 этаж, кирпичный дом",
+            "description": (
+                "Продается 2-комнатная квартира. Комнаты изолированы, газовая плита, "
+                "раздельный санузел. Два балкона (один в спальне, один на кухне). "
+                "Имеется вместительная теплая гардеробная."
+            ),
+            "image_url": (
+                "https://upload.wikimedia.org/wikipedia/commons/thumb/e/ee/"
+                "Bellevue_Apartment_Building%2C_Wilson_Street_and_Pinckney_Street%2C_Madison%2C_WI_"
+                "%2852745464310%29.jpg/960px-Bellevue_Apartment_Building%2C_Wilson_Street_and_"
+                "Pinckney_Street%2C_Madison%2C_WI_%2852745464310%29.jpg"
+            ),
+            "material": "Кирпич",
+            "rooms": 2,
+            "area": 65,
+            "kitchen_area": 9,
+            "floor": 3,
+            "floors_total": 5,
+            "year_built": 1985,
+        },
+        {
+            # «Кандидат в мониторинг»: по параметрам почти копия предыдущей, но дом 1972 года
+            # (старше 1975). При фильтре «Год постройки от» новее Logic Agent должен не отсеять
+            # её, а выдать deal_group = monitoring. Фото: тот же дом, другой ракурс.
+            "id": "test-apt-005",
+            "category": "apartment",
+            "city": "Алматы",
+            "lat": 43.2150,
+            "lon": 76.8800,
+            "price": 40_000_000,
+            "avg_market_price": 44_000_000,
+            "title": "2-комнатная квартира, 64 м², 4/4 этаж, кирпичный дом",
+            "description": (
+                "Квартира с изолированными комнатами, газовой плитой, раздельным санузлом "
+                "и двумя балконами. Требует косметического ремонта."
+            ),
+            "image_url": (
+                "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6b/"
+                "Bellevue_Apartment_Building%2C_Wilson_Street_and_Pinckney_Street%2C_Madison%2C_WI_"
+                "%2852744531787%29.jpg/960px-Bellevue_Apartment_Building%2C_Wilson_Street_and_"
+                "Pinckney_Street%2C_Madison%2C_WI_%2852744531787%29.jpg"
+            ),
+            "material": "Кирпич",
+            "rooms": 2,
+            "area": 64,
+            "kitchen_area": 8.5,
+            "floor": 4,
+            "floors_total": 4,
+            "year_built": 1972,
         },
     ]
 
