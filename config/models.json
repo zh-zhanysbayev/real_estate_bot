@@ -22,6 +22,11 @@
     "commercial": {"provider": "google", "model_name": "gemini-3.5-flash-lite", "api_key_env": "GOOGLE_API_KEY"}
   },
 
+  "search": {
+    "default":    {"provider": "openrouter", "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free", "api_key_env": "OPENROUTER_API_KEY"},
+    "fallback":   {"provider": "google",     "model_name": "gemini-3.5-flash-lite",                  "api_key_env": "GOOGLE_API_KEY"}
+  },
+
   "checker": {
     "default":    {"provider": "openrouter", "model_name": "nvidia/nemotron-3.5-super-vl:free", "api_key_env": "OPENROUTER_API_KEY"}
   }

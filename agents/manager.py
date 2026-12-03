@@ -5,6 +5,9 @@
   ✅ В избранное  -> data/favorites.json
   ❌ Отклонить    -> бот спрашивает причину -> data/user_preferences.txt
 
+/text_search — поиск по свободному тексту: LLM извлекает параметры в JSON (core/search_query.py),
+код сохраняет их строкой критериев и сразу запускает поиск.
+
 /settings — пошаговая анкета (город, категория, параметры категории) с кнопками «Пропустить»
 и «Назад»; итог — одна строка критериев в data/user_preferences.txt.
 
@@ -26,7 +29,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import aiofiles
 from aiogram import Bot, F, Router
@@ -42,6 +45,7 @@ from core.cities import CITY_INFO, canonical_city, twogis_url
 from core.llm import LLMError, LLMHub
 from core.preferences import active_category, criteria_category, filter_by_category, is_criteria_line
 from core.pricing import categorize_deal, format_money_short, format_percent, sort_by_discount
+from core.search_query import SearchParams, build_search_line, matches_query, parse_search_query
 from core.settings import load_settings
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,15 @@ CATEGORY_REJECT_NAMES = {
     "commercial": "коммерческую недвижимость",
     "garage": "гаражи",
 }
+
+
+TEXT_SEARCH_PROMPT = "Напиши, что ты ищешь (например: двушка в Алматы до 40 млн с балконом)"
+MAX_QUERY_LENGTH = 500
+SEARCH_REFRESH_TIMEOUT = 300  # секунд на «Сканер -> Аналитик» внутри /text_search
+
+
+class TextSearchFlow(StatesGroup):
+    waiting_query = State()
 
 
 class RejectFlow(StatesGroup):
@@ -443,7 +456,11 @@ class Manager:
         settings: dict[str, Any] | None = None,
         data_dir: Path = DATA_DIR,
         checker: CardChecker | None = None,
+        refresh: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
+        # refresh — «Сканер -> Аналитик», передаётся из main.py; без него /text_search ищет
+        # по уже готовому filtered_listings.json.
+        self.refresh = refresh
         self.settings = settings or load_settings()
         self.hub = hub or LLMHub()
         self.checker = checker or (CardChecker(self.hub) if self.settings["checklist_enabled"] else None)
@@ -461,11 +478,13 @@ class Manager:
         self.router.message.register(self.on_start, CommandStart())
         self.router.message.register(self.on_show, Command("show"))
         self.router.message.register(self.on_settings, Command("settings"))
+        self.router.message.register(self.on_text_search, Command("text_search"))
         self.router.callback_query.register(self.on_favorite, F.data.startswith("fav:"))
         self.router.callback_query.register(self.on_reject, F.data.startswith("rej:"))
         # Ответы в диалогах: команды (/show, /start, ...) сюда не попадают и отменяют диалог.
         not_command = ~F.text.startswith("/")
         self.router.message.register(self.on_reject_reason, RejectFlow.waiting_reason, F.text, not_command)
+        self.router.message.register(self.on_text_search_query, TextSearchFlow.waiting_query, F.text, not_command)
         self.router.callback_query.register(self.on_settings_button, SettingsFlow.step, F.data.startswith("set:"))
         self.router.message.register(self.on_settings_text, SettingsFlow.step, F.text, not_command)
 
@@ -652,7 +671,8 @@ class Manager:
         await message.answer(
             "Привет! Я присылаю подходящие объявления о недвижимости.\n"
             "Новые карточки приходят автоматически. /show — показать новые прямо сейчас.\n"
-            "/settings — задать, что именно вы ищете."
+            "/settings — задать, что именно вы ищете.\n"
+            "/text_search — описать поиск своими словами."
         )
 
     async def on_show(self, message: Message, bot: Bot, state: FSMContext) -> None:
@@ -672,6 +692,56 @@ class Manager:
         count = await self.send_new_cards(bot, message.chat.id)
         if count == 0:
             await message.answer("Новых карточек пока нет.")
+
+    # -- /text_search: поиск по свободному тексту ----------------------------
+    async def on_text_search(self, message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await self._subscribe(message.chat.id)
+        await state.set_state(TextSearchFlow.waiting_query)
+        await message.answer(TEXT_SEARCH_PROMPT)
+
+    async def on_text_search_query(self, message: Message, bot: Bot, state: FSMContext) -> None:
+        query = " ".join((message.text or "").split())[:MAX_QUERY_LENGTH]
+        if not query:
+            return
+        await state.clear()
+        try:
+            params = await parse_search_query(self.hub, query)  # текст -> JSON (LLM)
+        except LLMError as e:
+            logger.warning("text search: cannot parse %r: %s", query, e)
+            await message.answer("Не получилось разобрать запрос. Попробуй ещё раз: /text_search")
+            return
+        if params is None:
+            await message.answer("Не понял, что искать. Назови город, комнаты, цену или балкон: /text_search")
+            return
+
+        line = build_search_line(params)
+        await self._save_criteria(params.category, line)  # строка становится последней = активной
+        await message.answer(f"Понял так: {html.escape(line)}\nИщу, это может занять пару минут…")
+        await self._run_search(message, bot, params)
+
+    async def _run_search(self, message: Message, bot: Bot, params: SearchParams) -> None:
+        """Обновляет объявления и показывает подходящие под запрос (в том числе уже присланные раньше)."""
+        if self.refresh is not None:
+            try:
+                await asyncio.wait_for(self.refresh(), SEARCH_REFRESH_TIMEOUT)
+            except Exception:  # в том числе таймаут
+                logger.exception("text search: refresh failed")
+                await message.answer("Не удалось обновить объявления, ищу среди ранее найденных.")
+
+        listings, _ = await self._listings_for_user()
+        found = sort_by_discount([item for item in listings if "id" in item and matches_query(item, params)])
+        if not found:
+            await message.answer("По этому запросу подходящих объявлений пока нет.")
+            return
+        await message.answer(build_market_report(found))
+        async with self._send_lock:
+            sent = 0
+            for item in found:
+                if await self._send_card(bot, message.chat.id, item):
+                    sent += 1
+        if sent == 0:
+            await message.answer("Объявления нашлись, но карточки не прошли проверку перед отправкой.")
 
     # -- /settings: анкета ---------------------------------------------------
     async def on_settings(self, message: Message, state: FSMContext) -> None:

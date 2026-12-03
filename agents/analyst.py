@@ -23,6 +23,7 @@ import asyncio
 import base64
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ import aiohttp
 from yarl import URL
 
 from core.categories import CATEGORIES, LISTING_FIELDS_FOR_LLM
-from core.llm import LLMError, LLMHub, extract_json_object
+from core.llm import LLMError, LLMHub, extract_json_object, extract_tag
 from core.preferences import filter_for_category
 from core.pricing import calculate_discount, categorize_deal, sort_by_discount
 from core.settings import load_settings
@@ -108,6 +109,20 @@ def valid_image_url(listing: dict[str, Any]) -> str | None:
         return url
     logger.warning("[%s] ignoring unsupported image_url: %.60s", listing.get("id"), url)
     return None
+
+
+def log_reasoning(listing_id: str, content: str | None) -> None:
+    """Печатает в консоль рассуждения модели из тега <размышление> (в данные и карточку они не попадают)."""
+    text = extract_tag(content or "", "размышление")
+    if text is None:
+        logger.info("[%s] model returned no <размышление> block", listing_id)
+        return
+    message = f"=== REASONING [{listing_id}] ===\n{text}\n=================="
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:  # вывод перенаправлен в файл с узкой кодировкой (cp1251 не знает «²»)
+        encoding = sys.stdout.encoding or "ascii"
+        print(message.encode(encoding, errors="replace").decode(encoding), flush=True)
 
 
 # =============================================================================
@@ -364,6 +379,7 @@ class LogicAgent:
         last_error: AnalysisError | None = None
         for attempt in range(1, LOGIC_ATTEMPTS + 1):
             content = await self.hub.complete(model_cfg, messages)
+            log_reasoning(listing_id, content)  # до разбора: мысли видны, даже если JSON битый
             try:
                 return self.parse_response(content, listing_id)
             except AnalysisError as e:
@@ -389,6 +405,7 @@ class Analyst:
         prompts = PromptLoader(prompts_dir)
         self.vision_agent = VisionAgent(self.hub, prompts)
         self.logic_agent = LogicAgent(self.hub, prompts, preferences_path)
+        self.last_run_failed = False  # True — в последнем прогоне не оценилось ни одно объявление
 
     async def analyze_listing(self, listing: dict[str, Any]) -> dict[str, Any]:
         """Два шага для одного объявления. При проблеме Logic Agent бросает LLMError (AnalysisError)."""
@@ -454,6 +471,10 @@ class Analyst:
         # Объявления обрабатываются параллельно; общий лимит запросов держит LLMHub.
         outcomes = await asyncio.gather(*(self._safe_analyze(item) for item in listings))
         analyzed = [r for r in outcomes if r is not None]
+        self.last_run_failed = bool(listings) and not analyzed
+        if self.last_run_failed:  # модели недоступны: не затираем прошлые результаты пустым списком
+            logger.error("No listing was analyzed; keeping previous %s", output_path)
+            return []
         # Самые выгодные (наибольшая скидка к рынку) — в начале файла.
         # «monitoring» проходит независимо от рейтинга: объявление идеально по всему, кроме года.
         kept = sort_by_discount(

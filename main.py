@@ -35,12 +35,23 @@ logger = logging.getLogger("main")
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
+_refresh_lock = asyncio.Lock()  # плановый прогон и /text_search не должны писать файлы одновременно
+
+
+async def refresh_listings(analyst: Analyst) -> None:
+    """Сканер -> Аналитик (без рассылки)."""
+    async with _refresh_lock:
+        await run_scanner()
+        await analyst.process_listings()
+        if analyst.last_run_failed:
+            raise RuntimeError("no listing was analyzed (LLM unavailable)")
+
+
 async def run_pipeline(analyst: Analyst, manager: Manager, bot: Bot) -> None:
     """Один прогон: Сканер -> Аналитик -> рассылка. Ошибка не должна останавливать планировщик."""
     logger.info("Pipeline started")
     try:
-        await run_scanner()
-        await analyst.process_listings()
+        await refresh_listings(analyst)
         await manager.broadcast_new_cards(bot)
     except Exception:
         logger.exception("Pipeline failed")
@@ -57,7 +68,7 @@ async def main(run_now: bool) -> None:
     settings = load_settings()
     hub = LLMHub()
     analyst = Analyst(hub, min_rating=settings["min_rating"])
-    manager = Manager(hub, settings)
+    manager = Manager(hub, settings, refresh=lambda: refresh_listings(analyst))
 
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
