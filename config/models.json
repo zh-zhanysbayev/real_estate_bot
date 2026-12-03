@@ -15,11 +15,11 @@
   },
 
   "vision": {
-    "default":    {"provider": "openrouter", "model_name": "google/gemma-4-31b-it:free", "api_key_env": "OPENROUTER_API_KEY"},
-    "apartment":  {"provider": "openrouter", "model_name": "google/gemma-4-31b-it:free", "api_key_env": "OPENROUTER_API_KEY"},
-    "house":      {"provider": "openrouter", "model_name": "google/gemma-4-31b-it:free", "api_key_env": "OPENROUTER_API_KEY"},
-    "land":       {"provider": "google",     "model_name": "gemini-3.5-flash",                  "api_key_env": "GOOGLE_API_KEY"},
-    "commercial": {"provider": "openrouter", "model_name": "google/gemma-4-31b-it:free", "api_key_env": "OPENROUTER_API_KEY"}
+    "default":    {"provider": "google", "model_name": "gemini-3.5-flash-lite", "api_key_env": "GOOGLE_API_KEY"},
+    "apartment":  {"provider": "google", "model_name": "gemini-3.5-flash-lite", "api_key_env": "GOOGLE_API_KEY"},
+    "house":      {"provider": "google", "model_name": "gemini-3.5-flash-lite", "api_key_env": "GOOGLE_API_KEY"},
+    "land":       {"provider": "google", "model_name": "gemini-3.5-flash-lite", "api_key_env": "GOOGLE_API_KEY"},
+    "commercial": {"provider": "google", "model_name": "gemini-3.5-flash-lite", "api_key_env": "GOOGLE_API_KEY"}
   },
 
   "checker": {

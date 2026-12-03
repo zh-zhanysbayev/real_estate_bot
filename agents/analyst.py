@@ -20,12 +20,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from pathlib import Path
 from typing import Any
 
 import aiofiles
+import aiohttp
 
 from core.categories import CATEGORIES, LISTING_FIELDS_FOR_LLM
 from core.llm import LLMError, LLMHub, extract_json_object
@@ -43,6 +45,10 @@ PREFERENCES_PATH = PROJECT_ROOT / "data" / "user_preferences.txt"
 
 # --- Vision Agent -------------------------------------------------------------
 VISION_USER_REQUEST = "Проанализируй приложенное фото объекта недвижимости и верни JSON."
+VISION_REQUEST_INTERVAL = 1.5  # секунд между стартами запросов к Vision Agent
+IMAGE_DOWNLOAD_TIMEOUT = 30.0
+MAX_IMAGE_BYTES = 8_000_000
+IMAGE_USER_AGENT = "real-estate-bot/0.1 (listing photo fetch)"
 VISION_UNKNOWN = "Не определить"
 VISION_MATERIALS = ("Кирпич", "Панель", "Монолит", "Дерево")
 VISION_CONDITIONS = ("Требует ремонта", "Косметический ремонт", "Хороший ремонт")
@@ -98,12 +104,57 @@ def valid_image_url(listing: dict[str, Any]) -> str | None:
 # =============================================================================
 # Шаг 1. Vision Agent
 # =============================================================================
+async def fetch_image_as_data_url(url: str) -> str:
+    """Скачивает фото и возвращает data:-URL для отправки в модель.
+
+    Провайдеры (например, Google) часто не могут сами скачать картинку по ссылке
+    («Cannot fetch content from the provided URL»), поэтому скачиваем её сами.
+    """
+    if url.startswith("data:image/"):
+        return url
+    timeout = aiohttp.ClientTimeout(total=IMAGE_DOWNLOAD_TIMEOUT)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": IMAGE_USER_AGENT}) as session:
+            async with session.get(url) as response:  # редиректы aiohttp выполняет сам
+                response.raise_for_status()
+                mime = response.content_type.lower()
+                if not mime.startswith("image/"):
+                    raise LLMError(f"image URL returned content-type {mime!r}")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    data.extend(chunk)
+                    if len(data) > MAX_IMAGE_BYTES:
+                        raise LLMError(f"image is larger than {MAX_IMAGE_BYTES // 1_000_000} MB")
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise LLMError(f"cannot download image: {type(e).__name__}: {e}") from e
+    return f"data:{mime};base64,{base64.b64encode(bytes(data)).decode('ascii')}"
+
+
 class VisionAgent:
     """Смотрит только на фото: планировка, материал дома, состояние ремонта."""
 
-    def __init__(self, hub: LLMHub, prompts: PromptLoader) -> None:
+    def __init__(
+        self, hub: LLMHub, prompts: PromptLoader, request_interval: float = VISION_REQUEST_INTERVAL
+    ) -> None:
         self.hub = hub
         self.prompts = prompts
+        self.request_interval = request_interval
+        self._throttle_lock = asyncio.Lock()
+        self._last_request = float("-inf")
+
+    async def _throttle(self) -> None:
+        """Выдерживает паузу между стартами запросов к Vision (защита от лимитов 429).
+
+        Объявления обрабатываются параллельно, поэтому простого sleep в каждой задаче мало:
+        все они проспали бы одно и то же время и ушли пачкой. Здесь запросы выстраиваются
+        в очередь, и между двумя соседними проходит не меньше request_interval секунд.
+        """
+        async with self._throttle_lock:
+            loop = asyncio.get_running_loop()
+            wait = self._last_request + self.request_interval - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_request = loop.time()
 
     @staticmethod
     def _pick(value: Any, allowed: tuple[str, ...]) -> str:
@@ -138,16 +189,18 @@ class VisionAgent:
         if not image_url:
             return None
         try:
+            image_data_url = await fetch_image_as_data_url(image_url)
             messages = [
                 {"role": "system", "content": self.prompts.read("vision/photo_analysis.md")},
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": VISION_USER_REQUEST},
-                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "image_url", "image_url": {"url": image_data_url}},
                     ],
                 },
             ]
+            await self._throttle()
             content = await self.hub.complete(self.hub.resolve("vision", category), messages)
             report = self.parse_response(content)
         except LLMError as e:
