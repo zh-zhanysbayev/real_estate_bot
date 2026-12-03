@@ -23,7 +23,6 @@ import asyncio
 import base64
 import json
 import logging
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +31,8 @@ import aiohttp
 from yarl import URL
 
 from core.categories import CATEGORIES, LISTING_FIELDS_FOR_LLM
-from core.llm import LLMError, LLMHub, extract_json_object, extract_tag
+from core.images import IMAGE_TYPES, local_image_path
+from core.llm import LLMError, LLMHub, extract_json_object, log_reasoning
 from core.preferences import filter_for_category
 from core.pricing import calculate_discount, categorize_deal, sort_by_discount
 from core.settings import load_settings
@@ -105,24 +105,10 @@ def valid_image_url(listing: dict[str, Any]) -> str | None:
     if not isinstance(url, str) or not url.strip():
         return None
     url = url.strip()
-    if url.startswith(("http://", "https://", "data:image/")):
+    if url.startswith(("http://", "https://", "data:image/")) or local_image_path(url):
         return url
     logger.warning("[%s] ignoring unsupported image_url: %.60s", listing.get("id"), url)
     return None
-
-
-def log_reasoning(listing_id: str, content: str | None) -> None:
-    """Печатает в консоль рассуждения модели из тега <размышление> (в данные и карточку они не попадают)."""
-    text = extract_tag(content or "", "размышление")
-    if text is None:
-        logger.info("[%s] model returned no <размышление> block", listing_id)
-        return
-    message = f"=== REASONING [{listing_id}] ===\n{text}\n=================="
-    try:
-        print(message, flush=True)
-    except UnicodeEncodeError:  # вывод перенаправлен в файл с узкой кодировкой (cp1251 не знает «²»)
-        encoding = sys.stdout.encoding or "ascii"
-        print(message.encode(encoding, errors="replace").decode(encoding), flush=True)
 
 
 # =============================================================================
@@ -155,6 +141,15 @@ async def fetch_image_as_data_url(url: str) -> str:
     """
     if url.startswith("data:image/"):
         return url
+    path = local_image_path(url)
+    if path is not None:  # фото из data/images
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            raise LLMError(f"cannot read image {path.name}: {e}") from e
+        if len(data) > MAX_IMAGE_BYTES:
+            raise LLMError(f"image is larger than {MAX_IMAGE_BYTES // 1_000_000} MB")
+        return f"data:{IMAGE_TYPES[path.suffix.lower()]};base64,{base64.b64encode(data).decode('ascii')}"
     for attempt in range(1, IMAGE_DOWNLOAD_ATTEMPTS + 1):
         try:
             mime, data = await _download_image(url)

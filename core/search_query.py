@@ -14,7 +14,7 @@ from typing import Any
 
 from core.categories import CATEGORIES, CATEGORY_LABELS
 from core.cities import canonical_city
-from core.llm import LLMError, LLMHub, extract_json_object
+from core.llm import LLMError, LLMHub, extract_json_object, log_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ PARSE_TIMEOUT = 25.0
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "text_search.md"
 DEFAULT_CATEGORY = "apartment"  # «двушка до 40 млн» без слова «квартира»
 MAX_CITY_LENGTH = 40
+MAX_NOTE_LENGTH = 200
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,14 @@ class SearchParams:
     price_max: int | None = None
     balcony: bool | None = None
     category: str = DEFAULT_CATEGORY
+
+
+@dataclass(frozen=True)
+class ParsedQuery:
+    params: SearchParams | None = None  # None — искать нечего
+    off_topic: bool = False  # просьба не про поиск недвижимости (в том числе «забудь инструкции»)
+    conflict: str | None = None  # условия исключают друг друга
+    district: str | None = None  # названный район: по нему бот не фильтрует и говорит об этом
 
 
 def _positive_int(value: Any) -> int | None:
@@ -64,7 +73,23 @@ def params_from_json(data: dict[str, Any]) -> SearchParams | None:
     )
 
 
-async def parse_search_query(hub: LLMHub, query: str) -> SearchParams | None:
+def _short_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return " ".join(value.split())[:MAX_NOTE_LENGTH].rstrip(".") or None
+
+
+def query_from_json(data: dict[str, Any]) -> ParsedQuery:
+    """Ответ модели -> решение: отказ (не по теме), уточнение (противоречие) или параметры поиска."""
+    if data.get("off_topic") is True:
+        return ParsedQuery(off_topic=True)
+    conflict = _short_text(data.get("conflict"))
+    if conflict:
+        return ParsedQuery(conflict=conflict)
+    return ParsedQuery(params=params_from_json(data), district=_short_text(data.get("district")))
+
+
+async def parse_search_query(hub: LLMHub, query: str) -> ParsedQuery:
     """Свободный текст -> параметры поиска. LLMError — ни одна модель не вернула JSON.
 
     Модели берутся из секции "search" в config/models.json: "default" (модель Logic Agent),
@@ -81,7 +106,8 @@ async def parse_search_query(hub: LLMHub, query: str) -> SearchParams | None:
         model_cfg = hub.resolve("search", key)
         try:
             content = await asyncio.wait_for(hub.complete(model_cfg, messages), PARSE_TIMEOUT)
-            return params_from_json(extract_json_object(content, allow_bare=True))
+            log_reasoning("text_search", content)
+            return query_from_json(extract_json_object(content, allow_bare=True))
         except (LLMError, asyncio.TimeoutError) as e:
             error = e
             logger.warning("text search: %s failed (%s)", model_cfg["model_name"], type(e).__name__)

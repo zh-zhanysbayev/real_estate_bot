@@ -41,7 +41,7 @@ class Listing(TypedDict):
     avg_market_price: NotRequired[int]  # средняя цена по рынку для такого же объекта
     title: str
     description: str
-    image_url: str
+    image_url: str  # ссылка или путь к файлу в data/images/ (лицензии фото — в README)
     material: NotRequired[str]  # материал дома (пока только у квартир): Кирпич, Панель, Монолит...
     rooms: NotRequired[int]  # квартира: число комнат
     area: NotRequired[float]  # квартира: общая площадь, м²
@@ -179,11 +179,7 @@ def generate_test_listings() -> list[Listing]:
                 "закрытый двор с парковкой, рядом школа, детский сад и парк. "
                 "Документы готовы к сделке."
             ),
-            "image_url": (
-                "https://upload.wikimedia.org/wikipedia/commons/thumb/5/5f/"
-                "T%C3%B6%C3%B6stuse_Street_%28Tallinn%29%2C_plattenbau_%282020-05-06%29.jpg/"
-                "960px-T%C3%B6%C3%B6stuse_Street_%28Tallinn%29%2C_plattenbau_%282020-05-06%29.jpg"
-            ),
+            "image_url": "data/images/panel_tallinn.jpg",
             "material": "Кирпич",
         },
         {
@@ -203,12 +199,7 @@ def generate_test_listings() -> list[Listing]:
                 "раздельный санузел. Два балкона (один в спальне, один на кухне). "
                 "Имеется вместительная теплая гардеробная."
             ),
-            "image_url": (
-                "https://upload.wikimedia.org/wikipedia/commons/thumb/e/ee/"
-                "Bellevue_Apartment_Building%2C_Wilson_Street_and_Pinckney_Street%2C_Madison%2C_WI_"
-                "%2852745464310%29.jpg/960px-Bellevue_Apartment_Building%2C_Wilson_Street_and_"
-                "Pinckney_Street%2C_Madison%2C_WI_%2852745464310%29.jpg"
-            ),
+            "image_url": "data/images/brick_bellevue_front.jpg",
             "material": "Кирпич",
             "rooms": 2,
             "area": 65,
@@ -233,12 +224,7 @@ def generate_test_listings() -> list[Listing]:
                 "Квартира с изолированными комнатами, газовой плитой, раздельным санузлом "
                 "и двумя балконами. Требует косметического ремонта."
             ),
-            "image_url": (
-                "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6b/"
-                "Bellevue_Apartment_Building%2C_Wilson_Street_and_Pinckney_Street%2C_Madison%2C_WI_"
-                "%2852744531787%29.jpg/960px-Bellevue_Apartment_Building%2C_Wilson_Street_and_"
-                "Pinckney_Street%2C_Madison%2C_WI_%2852744531787%29.jpg"
-            ),
+            "image_url": "data/images/brick_bellevue_side.jpg",
             "material": "Кирпич",
             "rooms": 2,
             "area": 64,

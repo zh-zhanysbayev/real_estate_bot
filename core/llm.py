@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +82,20 @@ def extract_tag(text: str, tag: str) -> str | None:
     pattern = rf"<{tag}>((?:(?!<{tag}>).)*?)</{tag}>"
     matches = re.findall(pattern, text, re.DOTALL | re.IGNORECASE)
     return matches[-1].strip() if matches else None
+
+
+def log_reasoning(listing_id: str, content: str | None) -> None:
+    """Печатает в консоль рассуждения модели из тега <размышление> (в данные и карточку они не попадают)."""
+    text = extract_tag(content or "", "размышление")
+    if text is None:
+        logger.info("[%s] model returned no <размышление> block", listing_id)
+        return
+    message = f"=== REASONING [{listing_id}] ===\n{text}\n=================="
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:  # вывод перенаправлен в файл с узкой кодировкой (cp1251 не знает «²»)
+        encoding = sys.stdout.encoding or "ascii"
+        print(message.encode(encoding, errors="replace").decode(encoding), flush=True)
 
 
 class LLMHub:

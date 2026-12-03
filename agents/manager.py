@@ -26,7 +26,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -37,11 +37,12 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.categories import CATEGORY_LABELS
 from core.checklist import CardChecker
 from core.cities import CITY_INFO, canonical_city, twogis_url
+from core.images import local_image_path
 from core.llm import LLMError, LLMHub
 from core.preferences import active_category, criteria_category, filter_by_category, is_criteria_line
 from core.pricing import categorize_deal, format_money_short, format_percent, sort_by_discount
@@ -71,6 +72,10 @@ CATEGORY_REJECT_NAMES = {
 
 TEXT_SEARCH_PROMPT = "Напиши, что ты ищешь (например: двушка в Алматы до 40 млн с балконом)"
 MAX_QUERY_LENGTH = 500
+OFF_TOPIC_REPLY = (
+    "Я помогаю только с поиском недвижимости и другие задачи не выполняю. "
+    "Опиши, какое жильё или объект ищешь: /text_search"
+)
 SEARCH_REFRESH_TIMEOUT = 300  # секунд на «Сканер -> Аналитик» внутри /text_search
 
 
@@ -468,6 +473,7 @@ class Manager:
         self.filtered_path = data_dir / "filtered_listings.json"
         self.favorites_path = data_dir / "favorites.json"
         self.preferences_path = data_dir / "user_preferences.txt"
+        self.raw_path = data_dir / "raw_listings.json"
         self.sent_path = data_dir / "sent_listings.json"
         self.subscribers_path = data_dir / "subscribers.json"
 
@@ -612,12 +618,17 @@ class Manager:
         image_url = listing.get("image_url")
         try:
             sent_with_photo = False
+            photo = None
             if isinstance(image_url, str) and image_url.startswith(("http://", "https://")):
+                photo = image_url
+            elif path := local_image_path(image_url):  # фото из data/images отправляется файлом
+                photo = FSInputFile(path)
+            if photo is not None:
                 try:
                     if len(text) <= CAPTION_LIMIT:
-                        await bot.send_photo(chat_id, image_url, caption=text, reply_markup=keyboard)
+                        await bot.send_photo(chat_id, photo, caption=text, reply_markup=keyboard)
                     else:
-                        await bot.send_photo(chat_id, image_url)
+                        await bot.send_photo(chat_id, photo)
                         await bot.send_message(chat_id, text, reply_markup=keyboard)
                     sent_with_photo = True
                 except TelegramBadRequest as e:  # Telegram не смог скачать фото по ссылке
@@ -706,18 +717,34 @@ class Manager:
             return
         await state.clear()
         try:
-            params = await parse_search_query(self.hub, query)  # текст -> JSON (LLM)
+            parsed = await parse_search_query(self.hub, query)  # текст -> JSON (LLM)
         except LLMError as e:
             logger.warning("text search: cannot parse %r: %s", query, e)
             await message.answer("Не получилось разобрать запрос. Попробуй ещё раз: /text_search")
             return
+        if parsed.off_topic:
+            await message.answer(OFF_TOPIC_REPLY)
+            return
+        if parsed.conflict:
+            await message.answer(
+                f"Не могу искать: условия исключают друг друга ({html.escape(parsed.conflict)}). "
+                "Уточни, что именно нужно: /text_search"
+            )
+            return
+        params = parsed.params
         if params is None:
             await message.answer("Не понял, что искать. Назови город, комнаты, цену или балкон: /text_search")
             return
 
         line = build_search_line(params)
         await self._save_criteria(params.category, line)  # строка становится последней = активной
-        await message.answer(f"Понял так: {html.escape(line)}\nИщу, это может занять пару минут…")
+        notes = [f"Понял так: {html.escape(line)}"]
+        if parsed.district:
+            notes.append(f"Район («{html.escape(parsed.district)}») не фильтрую: в объявлениях нет такого поля.")
+        if params.price_max is None:
+            notes.append("Бюджет не указан, поэтому цену не ограничиваю. Можно уточнить, например: «до 50 млн».")
+        notes.append("Ищу, это может занять пару минут…")
+        await message.answer("\n".join(notes))
         await self._run_search(message, bot, params)
 
     async def _run_search(self, message: Message, bot: Bot, params: SearchParams) -> None:
@@ -732,7 +759,7 @@ class Manager:
         listings, _ = await self._listings_for_user()
         found = sort_by_discount([item for item in listings if "id" in item and matches_query(item, params)])
         if not found:
-            await message.answer("По этому запросу подходящих объявлений пока нет.")
+            await message.answer(await self._explain_empty(params))
             return
         await message.answer(build_market_report(found))
         async with self._send_lock:
@@ -742,6 +769,29 @@ class Manager:
                     sent += 1
         if sent == 0:
             await message.answer("Объявления нашлись, но карточки не прошли проверку перед отправкой.")
+
+    async def _explain_empty(self, params: SearchParams) -> str:
+        """Почему ничего не нашлось. Считается кодом по собранным объявлениям, модель не участвует."""
+        reply = "По этому запросу подходящих объявлений пока нет."
+        raw = [item for item in await self._read_json(self.raw_path, []) if isinstance(item, dict)]
+        if not raw:
+            return reply
+        without_budget = replace(params, price_max=None)
+        candidates = [
+            item for item in raw if matches_query(item, without_budget) and _number(item.get("price"))
+        ]
+        if not candidates:
+            return f"{reply} В базе нет объявлений с такими параметрами ни по какой цене."
+        in_budget = [i for i in candidates if params.price_max is None or i["price"] <= params.price_max]
+        if not in_budget:
+            return (
+                f"{reply} За {format_price(params.price_max)} с такими параметрами в базе ничего нет: "
+                f"самое дешёвое объявление стоит {format_price(min(i['price'] for i in candidates))}."
+            )
+        return (
+            f"{reply} Объявлений с такими параметрами в базе: {len(in_budget)}, но они не прошли проверку "
+            "(низкий рейтинг: например, текст расходится с фото)."
+        )
 
     # -- /settings: анкета ---------------------------------------------------
     async def on_settings(self, message: Message, state: FSMContext) -> None:

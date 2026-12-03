@@ -5,7 +5,7 @@ Telegram-бот для мониторинга недвижимости: соби
 
 ## Архитектура
 
-Pipeline: **Scraper → Vision Agent (Google Gemini) → Logic Agent (OpenRouter) → Telegram Manager**
+Pipeline: **Scraper → Vision Agent (Google Gemini) → Logic Agent (Google Gemini) → Telegram Manager**
 
 ```
 agents/scraper.py   Сканер: тестовые объявления -> data/raw_listings.json
@@ -24,8 +24,8 @@ config/models.json  Модель и провайдер для каждой ро�
 | Роль | Провайдер | Модель |
 |---|---|---|
 | Vision Agent (`vision`) | Google | `gemini-3.5-flash-lite` |
-| Logic Agent (`analyst`) | OpenRouter | `nvidia/nemotron-3-ultra-550b-a55b:free` (участки: Google `gemini-3.5-flash`) |
-| Разбор запроса `/text_search` (`search`) | OpenRouter, запасная Google | модель Logic Agent; если за 25 с не ответила, `gemini-3.5-flash-lite` |
+| Logic Agent (`analyst`) | Google | `gemini-3.5-flash-lite` |
+| Разбор запроса `/text_search` (`search`) | Google | `gemini-3.5-flash-lite`; если за 25 с не ответила, `gemini-3.5-flash` |
 | Контролёр карточек (`checker`) | OpenRouter | `nvidia/nemotron-3.5-super-vl:free` |
 
 ## Реализация требований ДЗ 8-12
@@ -35,16 +35,19 @@ config/models.json  Модель и провайдер для каждой ро�
 | 8 | System Prompt | `prompts/system_base.md` (роль риелтора-аналитика и жёсткий запрет выдумывать данные) + 5 файлов категорий `prompts/categories/*.md` (квартира, дом, участок, коммерция, гараж), которые добавляют правила своей категории | В тестовых объявлениях часть данных намеренно не указана (категория земель у участка, аренда у коммерции, площадь у квартиры): модель обязана писать «не указано» и отмечать это во flags |
 | 9 | Few-shot + JSON, парсинг свободного текста | `prompts/logic_agent.md`: три примера в теге `<примеры>` (включая вежливый отказ, когда ответа нет в данных) и JSON-схема ответа. Команда `/text_search`: свободный текст -> LLM -> JSON `{city, rooms, price_max, balcony}` (`prompts/text_search.md`, `core/search_query.py`) -> `user_preferences.txt` -> поиск | `LogicAgent.parse_response` в `agents/analyst.py` отбрасывает невалидный JSON, рейтинг вне 1-10 и неверные типы полей (один повторный запрос, затем объявление пропускается); `params_from_json` отбрасывает поля неверного типа, а при пустом результате ничего не сохраняет |
 | 10 | Reasoning и его логирование | Промпт требует `<размышление>` перед `<json>`; `log_reasoning` в `agents/analyst.py` печатает рассуждения в консоль блоком `=== REASONING [id] ===` | `extract_json_object` (`core/llm.py`) берёт только содержимое `<json>`: рассуждения видны в консоли, но не попадают ни в данные, ни в карточку. Лимит ответа `MAX_TOKENS = 8000`, потому что бесплатные reasoning-модели тратят токены на рассуждение |
-| 11 | Условный Reasoning | Рассуждение включено там, где нужен анализ: Logic Agent и контролёр карточек. Vision Agent работает без рассуждения (промпт требует только JSON). Приветствие `/start` вообще не обращается к LLM | Vision Agent на `gemini-3.5-flash-lite` отвечает около 2 секунд (замер при выборе модели), анализ с рассуждением заметно дольше. Отдельного переключателя режимов по запросу пользователя нет |
+| 11 | Условный Reasoning | Рассуждение требуется там, где нужен анализ: Logic Agent, разбор `/text_search`, контролёр карточек. Vision Agent работает без рассуждения (только JSON). Приветствие `/start` не обращается к LLM | [comparison.md](comparison.md): 3 сложных запроса с рассуждением и без, время и точность |
 | 12 | Скилл-проверяльщик | `prompts/skill_checklist.md` (8 пунктов) + `core/checklist.py` | Отдельный вызов LLM проверяет готовую карточку перед отправкой (цена, город, числа выгодности, выдуманные факты, мусор в тексте); карточка, не прошедшая проверку, не отправляется. Если сам контролёр недоступен, карточка отправляется без проверки |
+
+Трудные кейсы с ответами «до» и «после» и фрагментами reasoning: [test_cases.md](test_cases.md).
 
 ## Мультиагентность (сверх ДЗ)
 
 - **Сканер** (`agents/scraper.py`): сейчас генерирует 8 тестовых объявлений (разные категории и города, намеренно
   «подвохи»). Загрузчик страниц на Playwright (`fetch_page_html`) готов, парсеры площадок и Instagram не написаны.
 - **Vision Agent** (Gemini): видит только фото и возвращает JSON `{layout, visual_material, condition}`:
-  планировка, материал дома, состояние ремонта. Фото скачивается кодом и отправляется в base64.
-- **Logic Agent** (Nemotron): не видит фото, получает текст, предпочтения пользователя и отчёт Vision Agent,
+  планировка, материал дома, состояние ремонта. Фото читается из `data/images/` (или скачивается по ссылке)
+  и отправляется в base64.
+- **Logic Agent** (Gemini): не видит фото, получает текст, предпочтения пользователя и отчёт Vision Agent,
   сверяет их и ставит `rating`, `deal_reason`, `deal_group`, `flags`.
 - **Куратор** (aiogram): карточки с кнопками «В избранное» и «Отклонить», анкета `/settings`,
   запоминает причины отказов.
@@ -63,7 +66,8 @@ config/models.json  Модель и провайдер для каждой ро�
 - **Фильтр выдачи по категории:** `/show` и рассылка присылают только категорию из последней строки
   критериев в `user_preferences.txt`.
 - **Поиск своими словами:** `/text_search` («двушка в Алматы до 40 млн с балконом»); цену, город и комнаты
-  после этого сверяет код.
+  после этого сверяет код. Посторонние просьбы получают отказ, противоречивые условия — просьбу уточнить,
+  а пустая выдача — объяснение (в том числе минимальную цену из базы).
 - **Мультигород и 2ГИС:** город выбирается в `/settings`, в карточке есть ссылка на карту.
 - **Отчёт по рынку:** `/show` начинается со сводки и топ-3 выгодных предложений.
 
@@ -101,11 +105,23 @@ DEEPSEEK_API_KEY=...     # не используется текущей конф
 `/text_search` (описать поиск своими словами), `/show` (показать новые карточки).
 Настройки порога рейтинга и интервала: `config/settings.json`.
 
+## Лицензии фотографий
+
+Фото в `data/images/` взяты с Wikimedia Commons (уменьшенные копии шириной 960 px) и используются как тестовые
+данные; объявления с ними вымышлены и к этим домам отношения не имеют.
+
+| Файл | Оригинал | Автор | Лицензия |
+|---|---|---|---|
+| `panel_tallinn.jpg` | [Tööstuse Street (Tallinn), plattenbau (2020-05-06)](https://commons.wikimedia.org/wiki/File:T%C3%B6%C3%B6stuse_Street_(Tallinn),_plattenbau_(2020-05-06).jpg) | Teet Koitjärv | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0) |
+| `brick_bellevue_front.jpg` | [Bellevue Apartment Building, Madison, WI (52745464310)](https://commons.wikimedia.org/wiki/File:Bellevue_Apartment_Building,_Wilson_Street_and_Pinckney_Street,_Madison,_WI_(52745464310).jpg) | Warren LeMay | [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0) |
+| `brick_bellevue_side.jpg` | [Bellevue Apartment Building, Madison, WI (52744531787)](https://commons.wikimedia.org/wiki/File:Bellevue_Apartment_Building,_Wilson_Street_and_Pinckney_Street,_Madison,_WI_(52744531787).jpg) | Warren LeMay | [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0) |
+
 ## Известные ограничения (для будущего SaaS)
 
 - Один `user_preferences.txt` на всех: для нескольких пользователей нужна БД и предпочтения по чатам.
 - Нет биллинга, дашборда и личного кабинета.
 - Тестовые данные вместо реального парсинга площадок (например, Крыши).
-- Бесплатные модели OpenRouter упираются в лимиты (429) и иногда возвращают пустой ответ: логика повторяет
-  запрос один раз, затем пропускает объявление.
+- Бесплатные тарифы моделей имеют лимиты (429); пустой или битый ответ Logic Agent повторяется один раз,
+  затем объявление пропускается.
+- Район города не фильтруется: в объявлениях нет такого поля.
 - Автоматических тестов в репозитории нет: проверки делались прогонами на тестовых данных.
