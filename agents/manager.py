@@ -40,7 +40,7 @@ from core.categories import CATEGORY_LABELS
 from core.checklist import CardChecker
 from core.cities import CITY_INFO, canonical_city, twogis_url
 from core.llm import LLMError, LLMHub
-from core.preferences import criteria_category, is_criteria_line
+from core.preferences import active_category, criteria_category, filter_by_category, is_criteria_line
 from core.pricing import categorize_deal, format_money_short, format_percent, sort_by_discount
 from core.settings import load_settings
 
@@ -53,6 +53,16 @@ MAX_REASON_LENGTH = 300
 MAX_CITY_LENGTH = 40
 
 REJECT_PROMPT = "Почему отклонили? Напиши причину (например: 'нет балкона', 'первый этаж')"
+
+
+# Что бот перестаёт присылать после отказа от карточки чужой категории (винительный падеж).
+CATEGORY_REJECT_NAMES = {
+    "apartment": "квартиры",
+    "house": "дома",
+    "land": "участки",
+    "commercial": "коммерческую недвижимость",
+    "garage": "гаражи",
+}
 
 
 class RejectFlow(StatesGroup):
@@ -542,6 +552,24 @@ class Manager:
                 await f.write("\n".join(lines) + "\n")
             os.replace(tmp, self.preferences_path)
 
+    async def _active_category(self) -> str | None:
+        """Категория, которую пользователь ищет сейчас: из последней строки критериев (None — не задана)."""
+        async with self._file_lock:
+            try:
+                async with aiofiles.open(self.preferences_path, encoding="utf-8") as f:
+                    return active_category(await f.read())
+            except FileNotFoundError:
+                return None
+            except OSError as e:
+                logger.warning("Cannot read %s: %s", self.preferences_path, e)
+                return None
+
+    async def _listings_for_user(self) -> tuple[list[dict[str, Any]], str | None]:
+        """filtered_listings.json, оставленные только в категории пользователя, и сама категория."""
+        listings = [l for l in await self._read_json(self.filtered_path, []) if isinstance(l, dict)]
+        category = await self._active_category()
+        return filter_by_category(listings, category), category
+
     # ------------------------------------------------------------ card sending
     async def _passes_checklist(self, listing: dict[str, Any]) -> bool:
         """Проверка карточки по чек-листу. Если сам контролёр недоступен — не блокируем отправку."""
@@ -591,7 +619,7 @@ class Manager:
     async def send_new_cards(self, bot: Bot, chat_id: int) -> int:
         """Отправляет карточки, которых этот чат ещё не получал. Возвращает число отправленных."""
         async with self._send_lock:
-            listings = await self._read_json(self.filtered_path, [])
+            listings, _ = await self._listings_for_user()  # только категория из /settings
             async with self._file_lock:
                 already = set((await self._read_json(self.sent_path, {})).get(str(chat_id), {}))
             new = [
@@ -630,9 +658,15 @@ class Manager:
     async def on_show(self, message: Message, bot: Bot, state: FSMContext) -> None:
         await state.clear()  # команда отменяет ожидание причины отказа и анкету
         await self._subscribe(message.chat.id)
-        listings = [l for l in await self._read_json(self.filtered_path, []) if isinstance(l, dict)]
+        listings, category = await self._listings_for_user()  # только категория из /settings
         if not listings:
-            await message.answer("Объявлений пока нет.")
+            if category:
+                await message.answer(
+                    f"В категории «{CATEGORY_LABELS[category]}» подходящих объявлений пока нет. "
+                    "Сменить категорию можно в /settings."
+                )
+            else:
+                await message.answer("Объявлений пока нет.")
             return
         await message.answer(build_market_report(listings))  # сначала сводка, потом карточки
         count = await self.send_new_cards(bot, message.chat.id)
@@ -765,12 +799,25 @@ class Manager:
         await callback.answer()
         await self._remove_buttons(callback)
         await state.set_state(RejectFlow.waiting_reason)
+        await state.update_data(rejected_key=(callback.data or "").split(":", 1)[-1])  # какую карточку отклонили
         await callback.message.answer(REJECT_PROMPT)
 
     async def on_reject_reason(self, message: Message, state: FSMContext) -> None:
         reason = " ".join((message.text or "").split())[:MAX_REASON_LENGTH]
         if not reason:
             return
+        data = await state.get_data()
         await self._append_preference(reason)
         await state.clear()
+
+        # Отказ от карточки не той категории, которую ищет пользователь: говорим, что такого больше не будет
+        # (это правда: /show и рассылка отдают только категорию из последней строки критериев).
+        rejected = await self._get_sent(message.chat.id, data.get("rejected_key") or "")
+        rejected_category = rejected.get("category") if rejected else None
+        searched = await self._active_category()
+        if searched and rejected_category in CATEGORY_REJECT_NAMES and rejected_category != searched:
+            await message.answer(
+                f"Понял, больше не буду присылать {CATEGORY_REJECT_NAMES[rejected_category]}. Записал ваш отказ."
+            )
+            return
         await message.answer(f"Записал: «{reason}». Спасибо!")

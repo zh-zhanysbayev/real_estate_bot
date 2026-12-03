@@ -34,6 +34,27 @@ def criteria_category(line: str) -> str | None:
     return match.group(1) if match else None
 
 
+def active_category(text: str) -> str | None:
+    """Ключ категории из ПОСЛЕДНЕЙ строки критериев ('apartment') или None, если критериев нет.
+
+    Последняя строка — та, что пользователь сохранил в /settings позже всех (при сохранении строка
+    категории переносится в конец списка критериев). Именно эту категорию он сейчас ищет.
+    """
+    label_to_key = {label: key for key, label in CATEGORY_LABELS.items()}
+    for raw in reversed(text.splitlines()):
+        line = raw.strip()
+        if is_criteria_line(line) and criteria_category(line) in label_to_key:
+            return label_to_key[criteria_category(line)]
+    return None
+
+
+def filter_by_category(listings: list[dict], category: str | None) -> list[dict]:
+    """Объявления только указанной категории; category=None — предпочтений нет, фильтра нет."""
+    if category is None:
+        return listings
+    return [item for item in listings if item.get("category") == category]
+
+
 def filter_for_category(text: str, category: str) -> str:
     """Оставляет причины отказов и критерии только своей категории (критерии дома не влияют на квартиру)."""
     own = CATEGORY_LABELS.get(category)
