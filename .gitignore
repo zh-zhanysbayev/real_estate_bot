@@ -12,3 +12,6 @@ __pycache__/
 
 # Virtual environments
 .venv/
+
+# terminal logs
+terminal request*.txt
